@@ -55,7 +55,7 @@ await (async () => {
     } finally { env.cleanup() }
   })
 
-  await test('READCACHE-3: phase transition out of explore resets read permission', async () => {
+  await test('READCACHE-3: phase transition out of explore preserves unified read cache', async () => {
     const env = mkEnv('explore')
     try {
       const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
@@ -66,7 +66,8 @@ await (async () => {
       const advanced = setPhase(env.db, env.cid, 'diagnose', 'test')
       assert.equal(advanced, true, 'READCACHE-3: setPhase explore→diagnose must succeed with explore event present')
       const second = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
-      assert.equal(second.is_error, false)
+      assert.equal(second.is_error, true, 'READCACHE-3: duplicate read across explore→diagnose must be rejected by unified cache')
+      assert.match(second.content, /already read/i)
     } finally { env.cleanup() }
   })
 

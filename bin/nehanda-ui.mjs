@@ -28,7 +28,7 @@ import { applyMcpConfig, loadMcpConfig, writeGlobalMcpConfig, readGlobalMcpConfi
 import { getMcpServer, closeAllMcpServers, listMcpServers, mcpListResources } from '../lib/mcp.mjs'
 import { invalidateMcpToolCache } from '../lib/tools.mjs'
 import { saveOpenAiCompatKey, resolveOpenAiCompatKey, saveSecureCredentials, resolveZhipuApiKey } from '../lib/auth.mjs'
-import { TOOL_VERBS, verbForTool, summarizeToolArgs, formatToolResultSuffix, formatToolResult, maskSecretAnswer, redactSensitiveCommand, formatBlockNotice } from '../lib/ui.mjs'
+import { TOOL_VERBS, verbForTool, summarizeToolArgs, formatToolResultSuffix, formatToolResult, formatToolCallCard, maskSecretAnswer, redactSensitiveCommand, formatBlockNotice } from '../lib/ui.mjs'
 import {
   PICKER_THRESHOLD,
   createAskIdSequencer,
@@ -1116,14 +1116,14 @@ bridge.onSubmit = async (text) => {
         lastToolArgs.set(name, args)
         toolStarts.set(name, Date.now())
         const summary = summarizeToolArgs(name, args)
-        bridge.addMessage({ role: 'system', text: `  ⚙ ${name}${summary ? `(${summary})` : ''}` })
         bridge.updateSpinner(verbForTool(name) + (summary ? ' ' + summary : ''))
       },
       onToolResult(name, c, err) {
         if (aborted) return
-        const preview = String(c || '').slice(0, 120).replace(/\n/g, ' ')
-        const suffix = formatToolResultSuffix(name, c, { startedAt: toolStarts.get(name), args: lastToolArgs.get(name) })
-        bridge.addMessage({ role: 'system', text: formatToolResult(name, String(c || ''), err, { preview }) + suffix })
+        const start = toolStarts.get(name)
+        const duration = start ? Date.now() - start : null
+        const args = lastToolArgs.get(name) || {}
+        bridge.addMessage({ role: 'system', text: formatToolCallCard(name, args, c, err, duration) })
         bridge.updateSpinner(null)
       },
     }
