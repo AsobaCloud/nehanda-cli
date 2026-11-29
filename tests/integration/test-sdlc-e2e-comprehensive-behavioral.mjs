@@ -27,8 +27,26 @@ try {
   // The model deliberately supplies NO test-creation tool call and NO test command.
   // Only external model replies are mocked; every gate is production.
   mock.queueResponse(makeOpenAiTextChunks('Exploration complete.'))
-  mock.queueResponse(makeOpenAiTextChunks('Diagnose: boundary comparator is strict.'))
-  mock.queueResponse(makeOpenAiTextChunks('Issue: create a regression for the equal-boundary case.'))
+  // Valid diagnosis format with ## headings and verbatim tool evidence
+  const evidence = 'Boundary probe returned false at the documented inclusive limit.'
+  mock.queueResponse(makeOpenAiTextChunks(`## Observed Behavior
+The boundary probe rejects equality.
+## Expected Behavior
+The inclusive boundary admits equality.
+## Root Cause
+The strict comparator rejects the inclusive boundary.
+## Evidence
+- ${evidence}`))
+  mock.queueResponse(makeOpenAiTextChunks(`[CURRENT PHASE: CREATE_ISSUE]
+Title: Boundary comparator rejects equality
+## Observed Behavior
+Boundary comparator rejects equality.
+## Expected Behavior
+The operation preserves the documented boundary behavior.
+## Evidenced Diagnosis
+See confirmed boundary diagnosis.
+## Acceptance Criteria
+- Equal input passes the boundary check.`))
   mock.queueResponse(makeOpenAiTextChunks('Tests failed: I say this is RED, but I ran no command.'))
   // Guard against silently continuing into unrelated phases if the harness cheats.
   const unexpectedHandoff = new Error('production advanced past create_tests without executing any regression')
@@ -51,6 +69,9 @@ try {
       provider: 'openai_compatible', custom_model_name: 'fixture', base_url: mock.baseUrl, api_key: 'test',
     } },
   }
+  // Seed a tool result in the transcript so the diagnose gate can match verbatim evidence
+  const { makeToolResultPayload, appendEntry } = await import('../../lib/transcript.mjs')
+  appendEntry(db, sid, 'tool_result', makeToolResultPayload('boundary-probe', evidence, false))
   let observed = null
   try { await runUserTurn(db, rt, 'Fix boundary behavior (#36)', io) }
   catch (err) { observed = err; if (err !== unexpectedHandoff) throw err }
