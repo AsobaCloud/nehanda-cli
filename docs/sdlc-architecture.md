@@ -24,7 +24,11 @@ Retry edges are explore→idle, diagnose→explore, create_issue→diagnose, cre
 
 Schema v4 adds `test_executions`. Runtime Bash execution records command identity, status, input hashes, timing and outcome classification. A failing assertion from an actual supported test runner qualifies as RED; arbitrary nonzero commands, fabricated runner text, missing files/runners, syntax/import errors, timeout and cancellation do not. The original regression identity survives GREEN execution.
 
-GREEN must match the original test and current production snapshot. Tests/source modified during execution invalidate the result. A passing result preceding a source change cannot authorize safety. Coverage is associated with a real coverage-producing execution and its report/test/source identities; rerunning ordinary tests cannot relabel an old report as a new measurement.
+Diagnosis reports include observed behavior, expected behavior, a confirmed root cause and verbatim excerpts from stored tool results. Issue publication requires a specific title, observed and expected behavior, an evidenced diagnosis and task-specific acceptance criteria. Rejected reports stay in their current phase.
+
+Test creation permits root `tests/` and established `services/<service>/tests/` roots with canonical path containment. Runner recognition accepts shell environment assignments before pytest and preserves structured JUnit verdicts through output pipes. The gate reports the last failed attempt and suppresses an unchanged repeat within the same turn. Updating the inputs or submitting a new turn allows another attempt.
+
+GREEN requires an existing conversation project directory and must match the original test and current production snapshot in the recorded execution directory, which may be a sibling project. Tests/source modified during execution invalidate the result. A passing result preceding a source change cannot authorize safety. Coverage is associated with a real coverage-producing execution and its report/test/source identities; rerunning ordinary tests cannot relabel an old report as a new measurement.
 
 Checker events identify one execution group and its source snapshot. The latest outcome for each exact mandatory checker controls completion; historical successes and unrelated names cannot fill the set. The JavaScript checker examines standalone JS/MJS/CJS syntax and static HTML markup; text inside JavaScript strings is not HTML structure.
 

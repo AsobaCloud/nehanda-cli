@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { diagnosisReport, issueReport } from '../fixtures/sdlcAcceptance.mjs'
 /** Canonical AGENTS workflow gate matrix (production APIs; no legacy 'test' phase). */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -34,10 +35,10 @@ test('AGENTS-SDLC-1: cannot skip evidence-gated canonical stages', async () => {
       .run(f.cid, 'explored src/bounds.mjs')
     assert.equal(setPhase(f.db, f.cid, 'diagnose'), true)
     assert.equal(canTransition(f.db, f.cid, 'create_issue'), false, 'diagnosis not recorded')
-    assert.equal(await diagnoseGate(f.db, f.rt, { println() {} }, 'Root cause: strict boundary comparator'), true)
+    assert.equal(await diagnoseGate(f.db, f.rt, { println() {} }, diagnosisReport(f.db, f.sid, 'Root cause: strict boundary comparator')), true)
     assert.equal(getPhase(f.db, f.cid), 'create_issue')
     assert.equal(canTransition(f.db, f.cid, 'create_tests'), false, 'no issue artifact')
-    assert.equal(await createIssueGate(f.db, f.rt, { println() {} }, 'Fix strict boundary comparator'), true)
+    assert.equal(await createIssueGate(f.db, f.rt, { println() {} }, issueReport('Fix strict boundary comparator')), true)
     assert.equal(getPhase(f.db, f.cid), 'create_tests')
     assert.equal(await createTestsGate(f.db, f.rt, { println() {} }, 'model claimed red'), false,
       'create_tests cannot advance on unsupported model text')

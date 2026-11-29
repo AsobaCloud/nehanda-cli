@@ -154,15 +154,28 @@ try {
   // Subsequent model turns supply actions, never fabricated tool results.
   // Canonical order: diagnose, create_issue, create_tests, planning,
   // implement, verify. Native safety checks run after verification.
-  mock.queueResponse(makeOpenAiTextChunks(
-    'Root cause: memory use exactly equal to the configured limit is rejected by the strict comparison in src/memory.mjs.'
-  ))
-  mock.queueResponse(makeOpenAiTextChunks('Issue #36: fix memory-limit boundary behavior.'))
+  mock.queueResponse(makeOpenAiTextChunks(`## Observed Behavior
+Memory usage equal to the limit is rejected.
+## Expected Behavior
+Memory usage equal to the limit is permitted.
+## Root Cause
+The strict comparator in src/memory.mjs rejects the equality boundary.
+## Evidence
+- return used < limit`))
+  mock.queueResponse(makeOpenAiTextChunks(`Title: Fix memory-limit boundary behavior
+## Observed Behavior
+Memory usage equal to the limit is rejected.
+## Expected Behavior
+Memory usage equal to the limit is permitted.
+## Evidenced Diagnosis
+The strict comparator in src/memory.mjs rejects the equality boundary.
+## Acceptance Criteria
+- Memory usage equal to the limit is permitted.`))
   mock.queueResponse(makeOpenAiToolCallChunks('Write', { file_path: testPath, content: behavioralTest }))
   mock.queueResponse(makeOpenAiToolCallChunks('Bash', { command: redGreenCommand }))
   mock.queueResponse(makeOpenAiTextChunks('Behavioral regression fails on the equality boundary (RED).'))
   mock.queueResponse(makeOpenAiTextChunks(`## Issue Reference
-Issue #36
+#1
 
 ## Behavioral Specification
 Given a finite memory usage and positive limit

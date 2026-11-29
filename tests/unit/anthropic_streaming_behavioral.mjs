@@ -311,12 +311,13 @@ for (const [label,answer,expected] of [['yes','y','idle'],['no','n','confirm_fix
 }
 
 await test('AN-6: diagnosis records a real issue and stops test creation without executed RED', async () => {
+  const { diagnosisReport, issueReport } = await import('../fixtures/sdlcAcceptance.mjs')
   const server=await startMockLlmServer(),{db,dbPath,dir}=tmpDb()
   const previousBase=process.env.ANTHROPIC_BASE_URL,previousKey=process.env.ANTHROPIC_API_KEY
   process.env.ANTHROPIC_BASE_URL=server.origin;process.env.ANTHROPIC_API_KEY='test-key'
   db.prepare("UPDATE conversations SET phase='diagnose',project_dir=? WHERE id='c1'").run(dir)
-  server.queueResponse(makeAnthropicTextEvents('Observed equality rejection. Expected equality acceptance. Cause: strict comparison.'))
-  server.queueResponse(makeAnthropicTextEvents('Correct equality boundary (#36)'))
+  server.queueResponse(makeAnthropicTextEvents(diagnosisReport(db, 's1', 'The strict comparison rejects equality.')))
+  server.queueResponse(makeAnthropicTextEvents(issueReport('Correct equality boundary')))
   server.queueResponse(makeAnthropicTextEvents('Tests have not executed yet.'))
   try {
     await runUserTurn(db,makeRt(server.origin,{cwd:dir,runtimeDbPath:dbPath}),'Diagnose the equality boundary',quietIo)

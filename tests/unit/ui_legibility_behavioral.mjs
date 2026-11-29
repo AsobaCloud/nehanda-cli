@@ -24,6 +24,7 @@ import {
   summarizeToolArgs,
   verbForTool,
   formatToolResultSuffix,
+  formatToolCallCard,
   Spinner,
 } from '../../lib/ui.mjs'
 
@@ -154,9 +155,14 @@ await test('PL-4 (source-contract): REPL shows "esc to cancel" while a turn is r
   assert.ok(src.includes('key.escape'), 'Esc key handler must stay wired to abortCurrent')
 })
 
-await test('PL-5 (source-contract): tool result preview stays capped at 120 chars', () => {
-  const src = fs.readFileSync(new URL('../../bin/nehanda-ui.mjs', import.meta.url), 'utf8')
-  assert.ok(src.includes('slice(0, 120)'), 'onToolResult must keep the 120-char preview cap')
+await test('PL-5 (#60): tool result cards preserve multiline output and fold after 35 lines', () => {
+  const firstLine = 'first-line-' + 'x'.repeat(150)
+  const output = [firstLine, ...Array.from({ length: 36 }, (_, index) => `result-${index + 2}-end`)]
+  const card = formatToolCallCard('Bash', {}, output.join('\n'), false)
+  assert.ok(card.includes(firstLine + '\n    result-2-end'))
+  assert.ok(card.includes('result-35-end'))
+  assert.ok(!card.includes('result-36-end'))
+  assert.ok(card.includes('2 lines hidden'))
 })
 
 await test('PL-1 (source-contract): bridge exposes a live spinner channel and the turn io uses it', () => {

@@ -1,3 +1,4 @@
+import { issueReport } from '../fixtures/sdlcAcceptance.mjs'
 /** #36 C-2: invoke the real gate, not createIssue plus test-authored success events. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -9,9 +10,9 @@ import {setPhase,getPhase} from '../../lib/workflow.mjs'
 test('CI-1: Given diagnosis, When issue gate runs, Then actual artifact/event and create_tests',async()=>{
  const f=fixture('issue','diagnose')
  try {
-  f.event('diagnosis_recorded',{diagnosis:'Strict comparator rejects the documented equality boundary'})
+  f.event('diagnosis_recorded',{status:'confirmed', diagnosis:'Strict comparator rejects the documented equality boundary'})
   assert.equal(setPhase(f.db,f.cid,'create_issue'),true)
-  assert.equal(await createIssueGate(f.db,f.rt,yesIo,'Equality admission regression (#36)'),true)
+  assert.equal(await createIssueGate(f.db,f.rt,yesIo,issueReport('Equality admission regression (#36)')),true)
   const events=f.rows('issue_created');assert.equal(events.length,1)
   const issue=JSON.parse(events[0].detail)
   assert.ok(Number.isInteger(issue.issueNumber)&&issue.issueNumber>0)

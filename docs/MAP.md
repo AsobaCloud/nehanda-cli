@@ -2,6 +2,8 @@
 
 Reference document for key architectural decisions, module contracts, and follow-on work. Updated alongside code changes.
 
+The [SDLC architecture](sdlc-architecture.md) documents diagnosis, issue publication, test-directory authorization, and structured RED evidence (#59).
+
 ---
 
 ## Laya System-1 Integration (#4)

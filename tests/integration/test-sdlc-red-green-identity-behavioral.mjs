@@ -123,3 +123,16 @@ test('GREEN-8: missing project context cannot turn a successful process into ver
   assert.equal(await verifyGate(f.db,f.rt,yesIo),true)
  }finally{f.close()}
 })
+
+test('GREEN-9 (#60): configured project context preserves evidence from a sibling working directory', async () => {
+ const f = await verifiedFixture('sibling-project-context')
+ try {
+  const projectDir = path.join(f.root, 'original-project')
+  fs.mkdirSync(projectDir)
+  f.db.prepare('UPDATE conversations SET project_dir=? WHERE id=?').run(projectDir, f.cid)
+  const green = await executeBuiltinTool(f.db, f.rt, 'Bash', { command: redCommand }, yesIo)
+  assert.equal(green.is_error, false)
+  assert.equal(await verifyGate(f.db, f.rt, yesIo), true)
+  assert.equal(getPhase(f.db, f.cid), 'safety')
+ } finally { f.close() }
+})

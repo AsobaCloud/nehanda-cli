@@ -1,3 +1,4 @@
+import { issueReport } from '../fixtures/sdlcAcceptance.mjs'
 /**
  * Issue #46: the planning prompt and the plan gate must be the same contract.
  *
@@ -61,8 +62,8 @@ test('AC-1: Given the planning system prompt, When generated, Then it requires #
 test('AC-2: Given a plan rendered from the mandated template, When planGate runs with a recorded issue and prior RED, Then it is accepted', async () => {
   const f = fixture('plan-issue-contract', 'create_issue')
   try {
-    f.event('diagnosis_recorded', { diagnosis: 'Three registries each claim to define core documentation.' })
-    assert.equal(await createIssueGate(f.db, f.rt, yesIo, 'Documentation lifecycle registry conflict'), true)
+    f.event('diagnosis_recorded', { status: 'confirmed', diagnosis: 'Three registries each claim to define core documentation.' })
+    assert.equal(await createIssueGate(f.db, f.rt, yesIo, issueReport('Documentation lifecycle registry conflict')), true)
     const issueNumber = JSON.parse(f.rows('issue_created')[0].detail).issueNumber
     assert.equal(getPhase(f.db, f.cid), 'create_tests')
 
@@ -101,9 +102,9 @@ test('AC-3: Given the empty-plan retry nudge, When persisted, Then it starts the
 test('AC-4: Given a create-issue reply led by the AGENTS phase banner, When the issue gate runs, Then the artifact title is the real title', async () => {
   const f = fixture('issue-banner-title', 'create_issue')
   try {
-    f.event('diagnosis_recorded', { diagnosis: 'Three registries each claim to define core documentation.' })
+    f.event('diagnosis_recorded', { status: 'confirmed', diagnosis: 'Three registries each claim to define core documentation.' })
     const text = '[CURRENT PHASE: CREATE_ISSUE]\nDocumentation lifecycle registry conflict'
-    assert.equal(await createIssueGate(f.db, f.rt, yesIo, text), true)
+    assert.equal(await createIssueGate(f.db, f.rt, yesIo, issueReport(text.split('\n').at(-1))), true)
     const detail = JSON.parse(f.rows('issue_created')[0].detail)
     const content = fs.readFileSync(detail.file, 'utf8')
     const titleLine = content.split('\n')[0]

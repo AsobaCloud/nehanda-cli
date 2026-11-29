@@ -51,6 +51,7 @@ run node tests/unit/test-setphase-validation.mjs
 run node tests/unit/test-acceptance-runner-behavioral.mjs
 run node tests/unit/test-mock-llm-server-behavioral.mjs
 run node tests/unit/test-structured-test-evidence-behavioral.mjs
+run node tests/unit/test-sdlc-evidence-gates-behavioral.mjs
 run node tests/unit/test-block-notice-behavioral.mjs
 run python3 tests/unit/tui_usability_behavioral.py --without-sandbox
 printf 'Unit suites failed: %s\n' "$failed"
