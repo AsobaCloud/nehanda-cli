@@ -575,10 +575,16 @@ function App({ bridge }) {
       setIsLoading(v)
       if (!v) { setSpinLabel(null); lastSpinLabelRef.current = null }
     }
-    // #23: Don't save 'Thinking' to lastSpinLabelRef — it's the generic sentinel
-    // that triggers TOOL_VERBS rotation in the Spinner component. Saving it
-    // defeats the fallback when the orchestrator sends 'Thinking' between iterations.
-    bridge.updateSpinner  = text => { if (text !== null && text !== 'Thinking') lastSpinLabelRef.current = text; setSpinLabel(text) }
+    // #23: Don't save 'Thinking' or transient '(N tokens)…' counters to lastSpinLabelRef —
+    // 'Thinking' triggers TOOL_VERBS rotation in the Spinner component, and token counters
+    // belong only to the active generation turn, not sticky fallback labels.
+    bridge.updateSpinner  = text => {
+      const isTransientCounter = /\(\d+ tokens\)…?$/.test(String(text)) // e.g. Thinking (N tokens)…
+      if (text !== null && text !== 'Thinking' && !isTransientCounter) {
+        lastSpinLabelRef.current = text
+      }
+      setSpinLabel(text)
+    }
     // HP-1a (#10): unique id per question — AskPrompt is keyed by it, so every
     // new wizard question remounts with an EMPTY input (no key carry-over).
     // opts.secret → the persisted transcript line is masked (HP-1b).
