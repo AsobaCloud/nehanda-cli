@@ -56,10 +56,10 @@ if (x >= 100) return x;
 
   const mock = await startMockLlmServer()
 
-  // Turn 1: Explore - read the file
-  mock.queueResponse(makeOpenAiTextChunks('I need to read the service file to understand the boundary issue.'))
+  // Turn 1: Explore - read the file, then complete, then summary
   mock.queueResponse(makeOpenAiToolCallChunks('Read', { file_path: 'src/service.mjs' }))
   mock.queueResponse(makeOpenAiTextChunks('Exploration complete.'))
+  mock.queueResponse(makeOpenAiTextChunks('Summary of src/service.mjs'))
 
   // Turn 2: Diagnose - model outputs reasoning then diagnosis
   // Simulate reasoning tokens followed by diagnosis output
@@ -77,6 +77,7 @@ The condition 'if (x >= 100) return x' uses >= which excludes 100, but the comme
 ## Evidence
 - // Boundary check - should be inclusive per spec
 - if (x >= 100) return x;`))
+  mock.queueResponse(makeOpenAiTextChunks('incomplete issue'))
 
   const rt = {
     sessionId: sid, conversationId: cid, cwd, runtimeDbPath: dbPath,
@@ -88,13 +89,7 @@ The condition 'if (x >= 100) return x' uses >= which excludes 100, but the comme
 
   const io = { println: () => {}, write: () => {}, ask: async () => 'y' }
 
-  // Run explore turn
-  await runUserTurn(db, rt, 'Fix boundary at 100 (#59)', io)
-
-  // Verify we're in diagnose phase
-  assert.equal(getPhase(db, cid), 'diagnose', 'Should be in diagnose phase after explore')
-
-  // Run diagnose turn
+  // Run autonomous explore -> diagnose -> create_issue turn
   await runUserTurn(db, rt, 'Fix boundary at 100 (#59)', io)
 
   // Verify diagnosis was recorded
@@ -120,7 +115,8 @@ The condition 'if (x >= 100) return x' uses >= which excludes 100, but the comme
 await test('DIAG-BEHAVIOR-2: diagnose phase rejects incomplete diagnosis', async () => {
   const { dir, dbPath } = tmpDb('diag-behav-2-')
   const cwd = path.join(dir, 'project')
-  fs.mkdirSync(cwd)
+  fs.mkdirSync(path.join(cwd, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(cwd, 'src/service.mjs'), `export function calculate(x) {\n  if (x > 100) return x\n  return 0\n}\n`)
 
   const db = openStore(dbPath)
   const cid = 'diag-behav-2-conv'
@@ -130,10 +126,14 @@ await test('DIAG-BEHAVIOR-2: diagnose phase rejects incomplete diagnosis', async
 
   const mock = await startMockLlmServer()
 
-  // Turn 1: Explore
+  // Turn 1: Explore with real file read
+  mock.queueResponse(makeOpenAiToolCallChunks('Read', { file_path: 'src/service.mjs' }))
   mock.queueResponse(makeOpenAiTextChunks('Exploration complete.'))
+  mock.queueResponse(makeOpenAiTextChunks('Summary of src/service.mjs'))
 
-  // Turn 2: Diagnose - model outputs incomplete diagnosis
+  // Turn 2: Diagnose - model outputs incomplete diagnosis repeatedly (stagnates in diagnose)
+  mock.queueResponse(makeOpenAiTextChunks(`This is not a proper diagnosis. I think the issue is somewhere.`))
+  mock.queueResponse(makeOpenAiTextChunks(`This is not a proper diagnosis. I think the issue is somewhere.`))
   mock.queueResponse(makeOpenAiTextChunks(`This is not a proper diagnosis. I think the issue is somewhere.`))
 
   const rt = {
@@ -177,6 +177,7 @@ await test('DIAG-BEHAVIOR-3: diagnose phase rejects diagnosis with evidence not 
   // Turn 1: Explore
   mock.queueResponse(makeOpenAiToolCallChunks('Read', { file_path: 'src/config.mjs' }))
   mock.queueResponse(makeOpenAiTextChunks('Exploration complete.'))
+  mock.queueResponse(makeOpenAiTextChunks('Summary of src/config.mjs'))
 
   // Turn 2: Diagnose - model cites evidence not in file
   mock.queueResponse(makeOpenAiTextChunks(`## Observed Behavior

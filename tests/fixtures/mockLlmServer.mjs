@@ -62,7 +62,7 @@ export function makeOpenAiToolCallChunks(toolName, argsObj, { id = 'call_'+crypt
 /**
  * Create an Anthropic-compatible SSE tool use stream.
  */
-export function makeAnthropicToolCallEvents(toolName, argsObj, { id = 'toolu_test_1', model = 'claude-3-7-sonnet' } = {}) {
+export function makeAnthropicToolCallEvents(toolName, argsObj, { id = 'toolu_' + crypto.randomUUID(), model = 'claude-3-7-sonnet' } = {}) {
   const argsJson = typeof argsObj === 'string' ? argsObj : JSON.stringify(argsObj)
   return [
     `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 40, output_tokens: 5 } } })}\n\n`,

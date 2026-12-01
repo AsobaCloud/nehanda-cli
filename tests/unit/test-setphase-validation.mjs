@@ -19,7 +19,7 @@ for(const name of ['EnterPlanMode','ExitPlanMode','SubmitImplementation','Submit
 test('SETPHASE: Given completed explore, When harness advances, Then exactly one phase event is persisted',()=>{
  const f=fixture('phase-event','explore')
  try{
-  f.event('exploration_complete',{files:['src/subject.mjs']})
+  f.event('exploration_complete',{sufficient:true,files:['src/subject.mjs']})
   assert.equal(setPhase(f.db,f.cid,'diagnose','acceptance_harness'),true)
   assert.equal(getPhase(f.db,f.cid),'diagnose')
   assert.deepEqual(f.rows('phase').map(r=>r.detail),['diagnose'])

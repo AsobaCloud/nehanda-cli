@@ -56,7 +56,7 @@ await (async () => {
     }
   })
 
-  await test('EXP-GATE-BOUNDARY-4: explore phase rejects planning/implement; diagnose requires exploration evidence', async () => {
+  await test('EXP-GATE-BOUNDARY-4: explore phase rejects planning/implement; diagnose requires evidence-backed exploration sufficiency', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gateboundary4-'))
     const dbPath = path.join(dir, 'db.sqlite')
     const db = openStore(dbPath)
@@ -64,9 +64,15 @@ await (async () => {
     db.prepare(`INSERT INTO conversations(id, project_dir, phase) VALUES (?, ?, 'explore')`).run(cid, dir)
     assert.equal(canTransition(db, cid, 'planning'), false)
     assert.equal(canTransition(db, cid, 'implement'), false)
+    const bareCid = 'c-gb4-bare'
+    db.prepare(`INSERT INTO conversations(id, project_dir, phase) VALUES (?, ?, 'explore')`).run(bareCid, dir)
+    db.prepare(`INSERT INTO events (conversation_id, event_type, detail) VALUES (?, ?, ?)`).run(bareCid, 'exploration_complete', 'EXP-GATE-BOUNDARY-4')
+    assert.equal(canTransition(db, bareCid, 'diagnose'), false, 'bare string event without evidence-backed sufficiency must reject')
     const diagnoseCid = 'c-gb4-diagnose'
     db.prepare(`INSERT INTO conversations(id, project_dir, phase) VALUES (?, ?, 'explore')`).run(diagnoseCid, dir)
-    db.prepare(`INSERT INTO events (conversation_id, event_type, detail) VALUES (?, ?, ?)`).run(diagnoseCid, 'exploration_complete', 'EXP-GATE-BOUNDARY-4')
+    db.prepare(`INSERT INTO events (conversation_id, event_type, detail) VALUES (?, ?, ?)`).run(
+      diagnoseCid, 'exploration_complete', JSON.stringify({ sufficient: true, files: ['src/boundary.mjs'] })
+    )
     assert.equal(canTransition(db, diagnoseCid, 'diagnose'), true)
     closeStore(dbPath); fs.rmSync(dir, { recursive: true, force: true })
   })

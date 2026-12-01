@@ -37,7 +37,7 @@ function tmpDb(prefix) {
   return { dir, dbPath: path.join(dir, 'phase.db') }
 }
 
-await test('DG-1: explore with observation allows diagnose transition', async () => {
+await test('DG-1: explore with evidence-backed sufficiency allows diagnose transition', async () => {
   const { dir, dbPath } = tmpDb('dg1-')
   const db = openStore(dbPath)
   const cid = 'conv-dg1'
@@ -47,12 +47,34 @@ await test('DG-1: explore with observation allows diagnose transition', async ()
   ).run(cid, dir)
   db.prepare(
     `INSERT INTO events (conversation_id, session_id, event_type, detail) VALUES (?, ?, ?, ?)`
-  ).run(cid, sid, 'exploration_complete', JSON.stringify({ file: 'MAP.md' }))
+  ).run(cid, sid, 'exploration_complete', JSON.stringify({ basis: 'explore_gate', sufficient: true, files: ['MAP.md'] }))
 
   try {
     const ok = setPhase(db, cid, 'diagnose')
-    assert.equal(ok, true, 'DG-1: setPhase should allow explore -> diagnose with evidence')
+    assert.equal(ok, true, 'DG-1: setPhase should allow explore -> diagnose with evidence-backed sufficiency')
     assert.equal(getPhase(db, cid), 'diagnose', 'DG-1: phase should become diagnose')
+  } finally {
+    try { closeStore(dbPath) } catch {}
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+})
+
+await test('DG-4 (AC-E1): bare exploration_complete event without sufficiency or files rejects diagnose transition', async () => {
+  const { dir, dbPath } = tmpDb('dg4-')
+  const db = openStore(dbPath)
+  const cid = 'conv-dg4'
+  const sid = 'sess-dg4'
+  db.prepare(
+    `INSERT INTO conversations (id, project_dir, phase) VALUES (?, ?, 'explore')`
+  ).run(cid, dir)
+  db.prepare(
+    `INSERT INTO events (conversation_id, session_id, event_type, detail) VALUES (?, ?, ?, ?)`
+  ).run(cid, sid, 'exploration_complete', JSON.stringify({ basis: 'explore_gate', files: [], confidence: 0.99 }))
+
+  try {
+    const ok = setPhase(db, cid, 'diagnose')
+    assert.equal(ok, false, 'DG-4: event/confidence alone without evidence must NOT authorize diagnose')
+    assert.equal(getPhase(db, cid), 'explore', 'DG-4: phase must remain explore')
   } finally {
     try { closeStore(dbPath) } catch {}
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}

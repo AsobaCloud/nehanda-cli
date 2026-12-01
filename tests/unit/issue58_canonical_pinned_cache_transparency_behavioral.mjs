@@ -102,7 +102,7 @@ await test('T-58-5 (AC-5): Read of AGENTS.md auto-pins and persists cache across
     assert.ok(agentsBlock, 'AGENTS.md must be pinned in pinned_context_blocks')
 
     // Transition to diagnose
-    env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, 'explore')
+    env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, JSON.stringify({ sufficient: true, files: ['AGENTS.md'] }))
     const advanced = setPhase(env.db, env.cid, 'diagnose', 'test')
     assert.equal(advanced, true)
 

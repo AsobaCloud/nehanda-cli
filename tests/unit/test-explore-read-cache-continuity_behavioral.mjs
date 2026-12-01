@@ -61,8 +61,8 @@ await (async () => {
       const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
       const first = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
       assert.equal(first.is_error, false)
-      // explore→diagnose requires an events row (workflow canTransition prerequisite)
-      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, 'explore')
+      // explore→diagnose requires evidence-backed exploration_complete event
+      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, JSON.stringify({ sufficient: true, files: ['MAP.md'] }))
       const advanced = setPhase(env.db, env.cid, 'diagnose', 'test')
       assert.equal(advanced, true, 'READCACHE-3: setPhase explore→diagnose must succeed with explore event present')
       const second = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
@@ -78,7 +78,7 @@ await (async () => {
       await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
       const n1 = env.db.prepare(`SELECT COUNT(*) AS n FROM memories`).get().n
       assert.ok(n1 >= 1, 'READCACHE-5: first explore Read must ingest')
-      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, 'explore')
+      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, JSON.stringify({ sufficient: true, files: ['MAP.md'] }))
       assert.equal(setPhase(env.db, env.cid, 'diagnose', 'test'), true)
       // Return through the legal diagnose -> explore edge; no test-side cache reset.
       assert.equal(setPhase(env.db,env.cid,'explore'),true)
@@ -111,7 +111,7 @@ await (async () => {
       const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
       const read = (offset, limit) => executeBuiltinTool(env.db, ctx, 'Read', { file_path: name, offset, limit }, io)
       assert.match((await read(0, 200)).content, /200\tsource line 200/)
-      env.db.prepare("INSERT INTO events(conversation_id,event_type,detail) VALUES (?,'exploration_complete',?)").run(env.cid, 'explore')
+      env.db.prepare("INSERT INTO events(conversation_id,event_type,detail) VALUES (?,'exploration_complete',?)").run(env.cid, JSON.stringify({ sufficient: true, files: [name] }))
       assert.equal(setPhase(env.db, env.cid, 'diagnose', 'test'), true)
       const found = await executeBuiltinTool(env.db, ctx, 'Grep', { path: name, pattern: '^class FactionData:', output_mode: 'content' }, io)
       assert.match(found.content, /:705:class FactionData:/)
@@ -174,6 +174,19 @@ await (async () => {
       } finally { env.cleanup() }
     })
   }
+
+  await test('READCACHE-11 (#61 / IJ-2): canonical alias duplicate read rejects before checking deleted file on disk', async () => {
+    const env = mkEnv('explore')
+    try {
+      const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
+      const first = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
+      assert.equal(first.is_error, false)
+      fs.rmSync(path.join(env.dir, 'MAP.md'))
+      const second = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: './MAP.md' }, io)
+      assert.equal(second.is_error, true)
+      assert.equal(second.content, '[harness] already read: ./MAP.md')
+    } finally { env.cleanup() }
+  })
 
   console.log(`\n${passed} passed, ${failed} failed`)
 })().catch(err => { console.error(err); process.exit(1) })

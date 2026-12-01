@@ -204,15 +204,21 @@ Then the usage is permitted
   calibrateRegressionFixture()
   // Laya is an external controller, not the behavior under test; deterministic
   // replies avoid 250ms sidecar timeouts and prevent incidental graph gating.
-  setLayaPredictOverride(async () => ({ answers: {
-    task_status: { choice: 'investigating', confidence: 0.9 },
-    sufficient: { noul: 0.05 }, missing_required: { noul: 0.9 },
-    further_utility: { noul: 0.9 }, contradiction: { noul: 0.01 },
-    episodic: { noul: 0.6 }, semantic: { noul: 0.7 }, procedural: { noul: 0.3 }, preference: { noul: 0.1 },
-    need_semantic: { noul: 0.6 }, need_temporal: { noul: 0.4 }, need_causal: { noul: 0.3 }, need_entity: { noul: 0.4 },
-    relevance: { noul: 0.7 }, relation_useful: { noul: 0.6 }, novelty: { noul: 0.3 }, supports_evidence: { noul: 0.7 },
-    semantic_related: { noul: 0.6 }, causal_influence: { noul: 0.3 }, same_episode: { noul: 0.4 }, entity_equivalent: { noul: 0.6 },
-  } }))
+  setLayaPredictOverride(async (stateText) => {
+    const s = String(stateText || '')
+    const isExploreSuff = s.startsWith('Exploration Sufficiency Assessment') && s.includes('memory.mjs')
+    const isDiagCausal = s.startsWith('Diagnosis Claim:') && s.includes('return used < limit')
+    const pass = isExploreSuff || isDiagCausal
+    return { answers: {
+      task_status: { choice: 'investigating', confidence: 0.9 },
+      sufficient: { noul: pass ? 0.92 : 0.05 }, missing_required: { noul: pass ? 0.05 : 0.9 },
+      further_utility: { noul: pass ? 0.1 : 0.9 }, contradiction: { noul: 0.01 },
+      episodic: { noul: 0.6 }, semantic: { noul: 0.7 }, procedural: { noul: 0.3 }, preference: { noul: 0.1 },
+      need_semantic: { noul: 0.6 }, need_temporal: { noul: 0.4 }, need_causal: { noul: 0.3 }, need_entity: { noul: 0.4 },
+      relevance: { noul: 0.7 }, relation_useful: { noul: 0.6 }, novelty: { noul: 0.3 }, supports_evidence: { noul: isDiagCausal ? 0.9 : 0.7 },
+      semantic_related: { noul: 0.6 }, causal_influence: { noul: isDiagCausal ? 0.9 : 0.3 }, same_episode: { noul: 0.4 }, entity_equivalent: { noul: 0.6 },
+    } }
+  })
 
   const asked = []
   const approvalSnapshots = []

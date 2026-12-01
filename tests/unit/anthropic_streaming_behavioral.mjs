@@ -247,7 +247,7 @@ await test('AN-3: end_turn after tool_use causes loop to exit — no infinite lo
   }
 })
 
-await test('AN-4: repeated MAP reads hand off to diagnosis with strict tool mask and durable evidence', async () => {
+await test('AN-4: repeated MAP reads respect strict tool mask, durable evidence, and AC-E3 non-auto-handoff when insufficient', async () => {
   const server = await startMockLlmServer()
   const previousSufficiency=layaResponse.answers.sufficient.noul
   layaResponse.answers.sufficient.noul=0.05
@@ -259,24 +259,18 @@ await test('AN-4: repeated MAP reads hand off to diagnosis with strict tool mask
   db.prepare("UPDATE conversations SET phase='explore',project_dir=? WHERE id='c1'").run(dir)
   server.queueResponse(makeAnthropicToolCallEvents('Read',{file_path:'MAP.md'}))
   server.queueResponse(makeAnthropicToolCallEvents('Read',{file_path:'./MAP.md'}))
-  server.queueResponse({id:'summary',type:'message',role:'assistant',content:[{type:'text',text:'MAP points to src/router.mjs.'}],usage:{input_tokens:1,output_tokens:1}})
-  server.queueResponse(makeAnthropicTextEvents('Further diagnosis requires operator evidence.'))
+  server.queueResponse(makeAnthropicToolCallEvents('Read',{file_path:'./MAP.md'}))
+  server.queueResponse(makeAnthropicTextEvents('Exploration complete.'))
   try {
-    const handoff=new Error('observed real Anthropic diagnose handoff')
-    const io={...quietIo,println(message){if(/Entering diagnose phase/.test(String(message)))throw handoff}}
-    try {await runUserTurn(db,makeRt(server.origin,{cwd:dir,runtimeDbPath:dbPath}),'Investigate the router failure',io)}
-    catch(error){if(error!==handoff)throw error}
-    assert.equal(db.prepare("SELECT phase FROM conversations WHERE id='c1'").get().phase,'diagnose')
-    assert.ok(server.requests.length<=4,'duplicate Read must hand off within four provider requests')
+    await runUserTurn(db,makeRt(server.origin,{cwd:dir,runtimeDbPath:dbPath}),'Investigate the router failure',quietIo)
+    assert.equal(db.prepare("SELECT phase FROM conversations WHERE id='c1'").get().phase,'explore','AC-E3: insufficient repeated MAP must remain in explore without auto-handoff')
+    assert.ok(server.requests.length<=4,'duplicate Read must converge within four provider requests')
     const explorationRequests=server.requests.filter(request=>request.body?.tools)
-    assert.equal(explorationRequests.length,2,'both original and repeated Read requests must execute')
+    assert.ok(explorationRequests.length>=2,'both original and repeated Read requests must execute')
     for (const request of explorationRequests) {
       assert.deepEqual(request.body.tools.map(t=>t.name).sort(),['Glob','Grep','Read'])
     }
     assert.ok(db.prepare("SELECT COUNT(*) AS n FROM memories WHERE session_id='s1'").get().n>0)
-    assert.ok(db.prepare("SELECT COUNT(*) AS n FROM pinned_context WHERE session_id='s1'").get().n>0)
-    const transcript=db.prepare("SELECT payload_json FROM transcript_entries WHERE session_id='s1' AND entry_type='user'").all().map(r=>r.payload_json).join('\n')
-    assert.match(transcript,/DIAGNOSE the observed behavior/)
   } finally {
     if(previousBase===undefined)delete process.env.ANTHROPIC_BASE_URL;else process.env.ANTHROPIC_BASE_URL=previousBase
     if(previousKey===undefined)delete process.env.ANTHROPIC_API_KEY;else process.env.ANTHROPIC_API_KEY=previousKey

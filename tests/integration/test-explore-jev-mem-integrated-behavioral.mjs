@@ -362,19 +362,21 @@ await test('IJ-3-NEG: insufficient graph allows the real exploration Read throug
   }
 })
 
-await test('IJ-4: request 21 is blocked; forced saturation persists evidence and hands off to diagnose', async () => {
-  // This case isolates the hard budget, so the external controller must keep
-  // requesting more evidence rather than taking the separate sufficiency exit.
-  setLayaPredictOverride(async () => ({ answers: {
-    ...layaOverride.answers,
-    sufficient: { noul: 0.05 },
-    further_utility: { noul: 0.95 },
-    missing_required: { noul: 0.95 },
-  } }))
+await test('IJ-4 (AC-E2 revised): >20 productive requests permitted until sufficiency is established', async () => {
+  setLayaPredictOverride(async (stateText) => {
+    const s = String(stateText || '')
+    const isSuff = s.startsWith('Exploration Sufficiency Assessment') && s.includes('endpoint-22.mjs')
+    return { answers: {
+      ...layaOverride.answers,
+      sufficient: { noul: isSuff ? 0.92 : 0.05 },
+      further_utility: { noul: isSuff ? 0.1 : 0.95 },
+      missing_required: { noul: isSuff ? 0.05 : 0.95 },
+    } }
+  })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ij4-'))
   const repo = path.join(dir, 'repo')
   fs.mkdirSync(repo, { recursive: true })
-  fs.writeFileSync(path.join(repo, 'MAP.md'), '# MAP\nrouter: src/index.mjs\n', 'utf8')
+  fs.mkdirSync(path.join(repo, 'src'))
   const dbPath = path.join(dir, 't.db')
   const db = openStore(dbPath)
   const cid = 'c-ij4'
@@ -384,39 +386,22 @@ await test('IJ-4: request 21 is blocked; forced saturation persists evidence and
 
   const mock = await startMockLlmServer()
   try {
-    assert.equal(
-      getPinnedContextBlocks(db, sid).length,
-      0,
-      'IJ-4 precondition: no pinned explore digest before the run'
-    )
-    assert.equal(
-      db.prepare(`SELECT COUNT(*) AS n FROM events WHERE conversation_id = ? AND event_type = 'saturation'`).get(cid).n,
-      0,
-      'IJ-4 precondition: no saturation event before the run'
-    )
-
-    // Productive distinct reads isolate the hard ceiling from the independent
-    // <=2-attempt duplicate-MAP convergence contract. No model reply concedes
-    // completion: the harness must still block explore request 21.
-    const EXPLORE_LIMIT = 20
-    fs.mkdirSync(path.join(repo, 'src'))
+    const TOTAL_READS = 23
     const paths = ['MAP.md']
-    for (let i = 1; i < EXPLORE_LIMIT; i++) {
+    for (let i = 1; i < TOTAL_READS; i++) {
       const file = `src/endpoint-${i}.mjs`
-      fs.writeFileSync(path.join(repo, file), `export const endpoint${i} = ${i}\n`)
+      const content = i === TOTAL_READS - 1
+        ? `export function healthCheck(val) { return val > 100 }\n`
+        : `export const endpoint${i} = ${i}\n`
+      fs.writeFileSync(path.join(repo, file), content)
       paths.push(file)
     }
     fs.writeFileSync(path.join(repo, 'MAP.md'), '# MAP\n' + paths.slice(1).join('\n'))
     for (const file of paths) {
       mock.queueResponse(makeOpenAiToolCallChunks('Read', { file_path: file }))
     }
-    // File summaries occur only after saturation and do not consume the
-    // exploration request budget.
-    for (const file of paths) mock.queueResponse(makeOpenAiTextChunks(`Evidence from ${file} retained.`))
+    mock.queueResponse(makeOpenAiTextChunks('Exploration complete.'))
 
-    let saturationModelRequests = null
-    let saturationPhase = null
-    let saturationNotice = null
     let diagnoseEntered = false
     const dispatchedPaths = []
     let successfulReads = 0
@@ -425,15 +410,8 @@ await test('IJ-4: request 21 is blocked; forced saturation persists evidence and
       ask: async () => 'y',
       println: (message) => {
         const line = String(message || '')
-        if (/\[explore\].*Saturation: request budget exhausted/i.test(line)) {
-          saturationModelRequests = mock.requestCount
-          saturationPhase = getPhase(db, cid)
-          saturationNotice = line
-        }
         if (/Entering diagnose phase\./.test(line)) {
           diagnoseEntered = true
-          // End this scenario at the actual handoff. Continuing would enter
-          // unrelated diagnose/issue/planning gates, which IJ-4 does not test.
           throw reachedHandoff
         }
       },
@@ -458,47 +436,26 @@ await test('IJ-4: request 21 is blocked; forced saturation persists evidence and
     }
 
     await assert.rejects(
-      withTimeout(runUserTurn(db, rt, 'Review health check endpoint (#37)', autoIo), 45000, 'IJ-4 runUserTurn'),
+      withTimeout(runUserTurn(db, rt, 'Fix healthCheck in src/endpoint-22.mjs (#59)', autoIo), 45000, 'IJ-4 runUserTurn'),
       (error) => error === reachedHandoff,
-      'IJ-4 must reach the production explore -> diagnose handoff before stopping the scenario'
+      'IJ-4 must complete >20 productive reads before handing off to diagnose'
     )
 
-    assert.equal(saturationPhase, 'explore', 'saturation must occur while still in explore')
-    assert.deepEqual(dispatchedPaths, paths, `hard cap must be reached through distinct productive reads; dispatched ${JSON.stringify(dispatchedPaths)}`)
-    assert.equal(successfulReads, EXPLORE_LIMIT, 'every budgeted request must produce new file evidence')
-    assert.equal(
-      saturationModelRequests,
-      EXPLORE_LIMIT,
-      `IJ-4: precisely ${EXPLORE_LIMIT} model requests must occur before explore blocks request ${EXPLORE_LIMIT + 1}`
-    )
-    assert.match(saturationNotice || '', /request budget exhausted at 20 upstream requests/i)
-    assert.equal(diagnoseEntered, true, 'explore must hand off to diagnose after saturation')
+    assert.deepEqual(dispatchedPaths, paths, `must dispatch all ${TOTAL_READS} distinct productive reads; got ${JSON.stringify(dispatchedPaths)}`)
+    assert.equal(successfulReads, TOTAL_READS, 'every productive request beyond 20 must succeed')
+    assert.equal(diagnoseEntered, true, 'explore must advance to diagnose once decisive late evidence is gathered')
     assert.equal(getPhase(db, cid), 'diagnose', 'handoff must persist diagnose as the next phase')
 
     const budgetEvents = db.prepare(`
-      SELECT event_type, detail FROM events
+      SELECT event_type FROM events
       WHERE conversation_id = ? AND event_type IN ('saturation', 'explore_request_budget_exhausted')
-      ORDER BY id
     `).all(cid)
-    const saturated = budgetEvents.filter((event) => event.event_type === 'saturation')
-    const exhausted = budgetEvents.filter((event) => event.event_type === 'explore_request_budget_exhausted')
-    assert.equal(saturated.length, 1, 'production must persist exactly one saturation event')
-    assert.equal(exhausted.length, 1, 'production must persist the explicit request-budget exhaustion event')
-
-    const detail = JSON.parse(saturated[0].detail)
-    assert.equal(detail.reason, 'explore_request_budget_exhausted')
-    assert.equal(detail.limit, EXPLORE_LIMIT)
-    assert.equal(detail.blockingRequest, EXPLORE_LIMIT + 1)
-    const exhaustedDetail = JSON.parse(exhausted[0].detail)
-    assert.equal(exhaustedDetail.limit, EXPLORE_LIMIT)
-    assert.equal(exhaustedDetail.blockingRequest, EXPLORE_LIMIT + 1)
+    assert.equal(budgetEvents.length, 0, 'productive exploration beyond 20 requests must NOT emit fixed-budget saturation')
 
     const pinned = getPinnedContextBlocks(db, sid)
     const digestEntry = pinned.find((entry) => entry.key === 'explore_candidates_snapshot')
-    assert.ok(digestEntry, 'saturation handoff must automatically persist explore_candidates_snapshot')
-    const digestText = digestEntry.content ?? digestEntry.value ?? ''
-    assert.match(String(digestText), /MAP\.md/, 'pinned digest must identify the file actually explored')
-    assert.equal(digestEntry.session_id, sid, 'pinned digest must belong to the test session')
+    assert.ok(digestEntry, 'explore handoff must persist explore_candidates_snapshot')
+    assert.match(String(digestEntry.content ?? digestEntry.value ?? ''), /endpoint-22\.mjs/, 'pinned digest must retain decisive late file')
   } finally {
     setLayaPredictOverride(async () => layaOverride)
     try { await mock.close() } finally {
@@ -522,10 +479,13 @@ await test('IJ-CTRL: upsertPinnedContext round-trip (module contract)', async ()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-await test('IJ-5: empty graph -> MAP -> targeted code -> Jev -> forced handoff in one production turn',async()=>{
+await test('IJ-5: empty graph -> MAP -> targeted code -> Jev -> handoff in one production turn',async()=>{
   const {fixture,providerRt,layaAnswers}=await import('../fixtures/sdlcAcceptance.mjs')
   const f=fixture('map-territory','idle');let mock
-  setLayaPredictOverride(async()=>layaAnswers(0.05))
+  setLayaPredictOverride(async(stateText)=>{
+    const s=String(stateText||'')
+    return layaAnswers(s.startsWith('Exploration Sufficiency Assessment')&&s.includes('admission.mjs')?0.92:0.05)
+  })
   try{
     fs.mkdirSync(path.join(f.cwd,'docs'));fs.mkdirSync(path.join(f.cwd,'src'))
     fs.writeFileSync(path.join(f.cwd,'docs/MAP.md'),'# MAP\nAdmission implementation: src/admission.mjs\n')
