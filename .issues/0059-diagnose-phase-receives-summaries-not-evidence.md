@@ -81,6 +81,11 @@ For exploration, replace the #37 hard fallback budget and forced-handoff clauses
 
 ## Verification Evidence
 
-- RED: pending test creation and execution.
-- GREEN / live model / safety / coverage: pending approved implementation and execution.
-- Previous implementation plan (including the 3,000-character cap): superseded. Prepare a new file/function plan after genuine RED; wait for explicit approval before production changes.
+- RED (2026-12-01, visual-feedback continuity suite): `tests/unit/test-visual-feedback-continuity_behavioral.mjs` — scenarios `VF-1b & VF-2b (Anthropic)` failed. Expected ≥5 Anthropic requests, observed 0; phase ended at `create_issue`; diagnose phase did not accept diagnosis.
+- Fix (approved slice, applied to `lib/orchestrate.mjs`): `makeAnthropicClient(cred, fetchImpl = globalThis.fetch)` now passes injectable `fetch` to Anthropic client constructors; call site passes `rt?.fetch ?? globalThis.fetch`. Removed mid-stream spinner stop on `content_block_start` tool_use in `runAnthropicPhase` (VF-1b/VF-2b: keep spinner live across the turn; stop only at turn end/error).
+- GREEN (2026-12-01): visual feedback suite GREEN (5/5); diagnose-phase suites GREEN (evidence: 5 passed; gate validation: 4 passed); all three repository safety checkers passed.
+- Pending: clean final broad behavioral batch run (previous run timed out at 300s); changed-production branch coverage ≥70% with current execution provenance; live-model acceptance (AC-6) with `OPENROUTER_API_KEY`; operator confirmation before closure/commit.
+
+## Current status (updated 2026-12-01)
+
+Working tree on `codex/61-read-range-cache` @ `4d718ea6` with uncommitted diagnose/visual-feedback fixes. Issue remains open pending: final clean broad behavioral batch, branch coverage ≥70%, live-model validation, and operator confirmation.

@@ -272,7 +272,8 @@ function Spinner({ label }) {
   const verb = (!label || label === 'Thinking')
     ? TOOL_VERBS[Math.floor(frame / 5) % TOOL_VERBS.length]
     : label
-  return e(Box, { marginLeft: 1 }, e(Text, { color: BRAND.accent }, SPINNER_FRAMES[frame % SPINNER_FRAMES.length] + ' '), e(Text, { dimColor: true }, verb + '…'))
+  const suffix = (verb.endsWith('…') || verb.endsWith('...')) ? '' : '…'
+  return e(Box, { marginLeft: 1 }, e(Text, { color: BRAND.accent }, SPINNER_FRAMES[frame % SPINNER_FRAMES.length] + ' '), e(Text, { dimColor: true }, verb + suffix))
 }
 function SlashMenu({ filter, selected = -1 }) {
   const matches = filterSlashAutocomplete(filter)
@@ -1038,6 +1039,7 @@ const runtimeSettings = {
 applyMcpConfig(runtimeSettings, process.cwd())
 
 bridge.onSubmit = async (text) => {
+  bridge.updateSpinner('Analyzing')
   const shown = redactSensitiveCommand(text)
   if (shown === text && bridge.inputHistory.at(-1) !== text) {
     bridge.inputHistory = [...bridge.inputHistory.slice(-99), text]
@@ -1046,7 +1048,6 @@ bridge.onSubmit = async (text) => {
   if (text.startsWith('/')) { await handleCommand(text, bridge); return }
 
   bridge.setLoading(true)
-  bridge.updateSpinner('Analyzing')
   if (inkAppInstance && typeof inkAppInstance.rerender === 'function') {
     inkAppInstance.rerender(e(App, { bridge }))
   }
