@@ -35,6 +35,7 @@ run node tests/unit/test-permission-reuse-behavioral.mjs
 run node tests/unit/test-jev-state-durability-behavioral.mjs
 run node tests/unit/test-jev-negative-observation-behavioral.mjs
 run node tests/unit/test-diagnose-phase-gate-behavioral.mjs
+run node tests/unit/issue63_diagnosis_contract_behavioral.mjs
 run node tests/unit/test-create-issue-phase-gate-behavioral.mjs
 run node tests/unit/test-red-before-plan-hitl-behavioral.mjs
 run node tests/unit/test-plan-gate-empty-retry.mjs
