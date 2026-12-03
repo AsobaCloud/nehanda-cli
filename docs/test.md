@@ -42,19 +42,7 @@ Inspect examined-file counts and diagnostics. Test/source/report identities must
 
 ## Legacy black-box architecture
 
-The Bash test driver launches the CLI against a Python HTTP server emitting SSE, then inspects the temporary SQLite database. The driver verifies persisted tool results, hooks, phase transitions and transcript entries through direct database assertions. The following helpers and row inventory describe that legacy harness.
-
-## Mock server protocol
-
-The mock server parses the last user message for directives:
-
-| Directive | Mock response | Use case |
-|-----------|--------------|----------|
-| `__TOOL__:Read:{"file_path":"/tmp/x"}` | Returns an SSE tool_call for `Read` with those args | Test tool execution |
-| `__ASSIST_TEXT__:hello world` | Returns SSE text content `hello world` | Test transcript persistence |
-| *(no directive)* | Returns `(mock) no directive` | Default behavior |
-
-The mock returns proper SSE streaming chunks (not plain JSON), matching what LM Studio and OpenAI return. This tests the full streaming parser path.
+The Bash driver launches the CLI and inspects the temporary SQLite database and tool results. Rows 34, 110 and 111 report skips because they require a real model session. The runner executes every row and exits nonzero if any row fails. ROW-02 compares the CLI-initialized database with the current store schema version. ROW-74 and ROW-92 assert that the harness rejects the retired transition tool and phase.
 
 ## Helper functions
 
@@ -74,10 +62,6 @@ The key helper for tool tests. Creates a fresh DB seeded in `implement` phase wi
 pj=$(tool_one 60 Read '{"file_path":"/tmp/test.txt"}')
 echo "$pj" | grep -q '"is_error":false'
 ```
-
-### `write_mock_server <port>`
-
-Starts the Python mock LLM server on the specified port. Sets `MOCK_PID` for cleanup.
 
 ### `put_effective_json <json>`
 
@@ -111,7 +95,7 @@ run_check ROW-XX row_XX
 | REPL commands | ROW-30 to ROW-38 | 6 |
 | Hooks | ROW-40, ROW-49 | 2 |
 | Permissions | ROW-50 to ROW-52 | 3 |
-| Tools | ROW-60 to ROW-85 | 10 |
+| Tools | ROW-60 to ROW-85 | 12 |
 | Workflow | ROW-91, ROW-92, ROW-95 | 3 |
 | Forbidden patterns | ROW-100 | 1 |
 | Payloads | ROW-110, ROW-111 | 2 |
@@ -121,7 +105,7 @@ run_check ROW-XX row_XX
 
 The following spec sections have coverage gaps:
 
-- Providers (ROW-10 to ROW-14): live provider tests with mock server
+- Providers (ROW-10 to ROW-14): live provider tests
 - Auth capabilities (ROW-20 to ROW-25): env var auth, logout, secret hiding, bare mode
 - Hook stdin fields (ROW-46 to ROW-48): stdin JSON shape, newline, env vars
 - Hook behavior (ROW-41 to ROW-45): sequential ordinals, exit 2 blocking, timeout, permission merge
