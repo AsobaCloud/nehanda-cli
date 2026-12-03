@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" viewBox="0 0 960 560" width="960" height="560"><title id="title">NEHANDA SYSTEM-1 • JEVMEM</title><desc id="desc">Model control plane, local worker, and SQLite memory. Nehanda TUI / REPL to Laya Python sidecar; Laya Python sidecar to System-1 typed decisions; System-1 typed decisions to SQLite state and prompt assembly.</desc>
+<rect width="960" height="560" rx="16" fill="#4551BF"/>
+<text x="32" y="37" font-family="DM Sans,Arial,sans-serif" font-size="19" font-weight="800" fill="#FFFFFF">NEHANDA SYSTEM-1 • JEVMEM</text>
+<text x="32" y="59" font-family="DM Sans,Arial,sans-serif" font-size="12" fill="#FFFFFF">Model control plane, local worker, and SQLite memory</text>
+<line x1="32" y1="73" x2="928" y2="73" stroke="#C7CCF2" stroke-width="1"/>
+<rect x="100" y="110.5" width="760" height="82.0" rx="12" fill="#2E378C" stroke="#5C67DE" stroke-width="1.2"/>
+<rect x="112" y="122.5" width="5" height="58.0" rx="2" fill="#C7CCF2"/>
+<text x="135" y="139.5" font-family="DM Sans,Arial,sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">Nehanda TUI / REPL</text>
+<text x="135" y="161.5" font-family="DM Sans,Arial,sans-serif" font-size="12" fill="#FFFFFF">bin/nehanda-ui.mjs or bin/agent.mjs</text>
+<line x1="480" y1="192.5" x2="480" y2="206.5" stroke="#C7CCF2" stroke-width="2.5" stroke-dasharray="4,3"/>
+<polygon points="480,210.5 474,202.5 486,202.5" fill="#C7CCF2"/>
+<rect x="100" y="210.5" width="760" height="82.0" rx="12" fill="#2E378C" stroke="#5C67DE" stroke-width="1.2"/>
+<rect x="112" y="222.5" width="5" height="58.0" rx="2" fill="#C7CCF2"/>
+<text x="135" y="239.5" font-family="DM Sans,Arial,sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">Laya Python sidecar</text>
+<text x="135" y="261.5" font-family="DM Sans,Arial,sans-serif" font-size="12" fill="#FFFFFF">lib/laya_sidecar.mjs; local stdio JSON protocol</text>
+<line x1="480" y1="292.5" x2="480" y2="306.5" stroke="#C7CCF2" stroke-width="2.5" stroke-dasharray="4,3"/>
+<polygon points="480,310.5 474,302.5 486,302.5" fill="#C7CCF2"/>
+<rect x="100" y="310.5" width="760" height="82.0" rx="12" fill="#2E378C" stroke="#5C67DE" stroke-width="1.2"/>
+<rect x="112" y="322.5" width="5" height="58.0" rx="2" fill="#C7CCF2"/>
+<text x="135" y="339.5" font-family="DM Sans,Arial,sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">System-1 typed decisions</text>
+<text x="135" y="361.5" font-family="DM Sans,Arial,sans-serif" font-size="12" fill="#FFFFFF">lib/laya.mjs; Jev-Mem write/read</text>
+<line x1="480" y1="392.5" x2="480" y2="406.5" stroke="#C7CCF2" stroke-width="2.5" stroke-dasharray="4,3"/>
+<polygon points="480,410.5 474,402.5 486,402.5" fill="#C7CCF2"/>
+<rect x="100" y="410.5" width="760" height="82.0" rx="12" fill="#0A0A0A" stroke="#5C67DE" stroke-width="1.2"/>
+<rect x="112" y="422.5" width="5" height="58.0" rx="2" fill="#C7CCF2"/>
+<text x="135" y="439.5" font-family="DM Sans,Arial,sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">SQLite state and prompt assembly</text>
+<text x="135" y="461.5" font-family="DM Sans,Arial,sans-serif" font-size="12" fill="#FFFFFF">memories, edges, laya_jev_state → compact.mjs</text>
+<text x="32" y="542" font-family="DM Sans,Arial,sans-serif" font-size="10" fill="#FFFFFF">Source: accompanying guide; deployment implementations not inspected</text>
+</svg>

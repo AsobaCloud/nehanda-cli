@@ -721,15 +721,20 @@ Session:
       ask: async (q) => {
         // Asking the user requires stopping — they need to see the prompt and type.
         app.stopLoading()
-        return app.askUser(String(q || ''))
+        try {
+          return await app.askUser(String(q || ''))
+        } finally {
+          app.startLoading('Analyzing')
+        }
       },
       spinner: {
-        start: (_label) => { app.startLoading() },
-        stop: () => { app.stopLoading() },
+        start: (label) => { app.startLoading(label); app.setSpinner?.(label ?? null) },
+        update: (label) => { if (label != null) app.setSpinner?.(label) },
+        stop: () => { app.setSpinner?.(null) },
       },
       // Structured tool events for Ink UI
-      onToolStart: (name) => { app.addToolStart(name) },
-      onToolResult: (name, content, isError) => { app.addToolResult(name, content, isError) },
+      onToolStart: (name) => { app.addToolStart(name); app.setSpinner?.(`Running ${name}`) },
+      onToolResult: (name, content, isError) => { app.addToolResult(name, content, isError); app.setSpinner?.(null) },
     }
     await runUserTurn(db, rt, line, io)
     app.stopLoading()
@@ -782,7 +787,12 @@ async function mainPipe(opts) {
     write: s => { spinner.stop(); output.write(s) },
     println: s => { spinner.stop(); console.log(s) },
     ask: async (q) => { spinner.stop(); if (!process.stdin.isTTY) return ''; return rl.question(q) },
-    spinner: { start: (label) => spinner.start(label), stop: () => spinner.stop() },
+    spinner: { start: (label) => spinner.start(label), update: (label) => spinner.update(label), stop: () => spinner.stop() },
+    onToolStart: (name, args) => {
+      const summary = ui.summarizeToolArgs?.(name, args)
+      spinner.update(ui.verbForTool(name) + (summary ? ' ' + summary : ''))
+    },
+    onToolResult: () => {},
   }
 
   // Pipe-mode banner

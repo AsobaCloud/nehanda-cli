@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { diagnosisReport, issueReport } from '../fixtures/sdlcAcceptance.mjs'
 /**
  * ISSUE-BIND — Actual diagnosis -> local issue -> RED -> plan association.
  * External LLM generation is not under test; real gate functions, filesystem
@@ -25,13 +26,13 @@ try {
   assert.equal(canTransition(db, cid, 'create_issue'), false, 'issue creation requires diagnosis evidence')
 
   const diagnosis = 'Root cause: src/bounds.mjs uses a strict less-than comparison on the equal boundary.'
-  assert.equal(await diagnoseGate(db, rt, io, diagnosis), true)
+  assert.equal(await diagnoseGate(db, rt, io, diagnosisReport(db, sid, diagnosis)), true)
   assert.equal(getPhase(db, cid), 'create_issue')
   const recordedDiagnosis = db.prepare("SELECT detail FROM events WHERE conversation_id=? AND event_type='diagnosis_recorded'").get(cid)
   assert.ok(recordedDiagnosis, 'diagnoseGate must persist the actual diagnosis')
   assert.match(JSON.parse(recordedDiagnosis.detail).diagnosis, /strict less-than comparison/)
 
-  assert.equal(await createIssueGate(db, rt, io, 'Fix the strict less-than boundary error in src/bounds.mjs'), true)
+  assert.equal(await createIssueGate(db, rt, io, issueReport('Fix the strict less-than boundary error in src/bounds.mjs')), true)
   assert.equal(getPhase(db, cid), 'create_tests')
   const issueEvents = db.prepare("SELECT detail FROM events WHERE conversation_id=? AND event_type='issue_created'").all(cid)
   assert.equal(issueEvents.length, 1, 'one production-created issue event')

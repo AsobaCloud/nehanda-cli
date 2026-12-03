@@ -46,8 +46,8 @@ await (async () => {
       // Force cache population in a separate throwaway conversation
       const other = mkEnv('explore')
       try {
-        const ctx2 = { cwd: other.dir, conversationId: other.cid, sessionId: other.sid, settings: {} }
-        await executeBuiltinTool(other.db, ctx2, 'Read', { file_path: 'MAP.md' }, io)
+        const ctx2 = { cwd: env.dir, conversationId: other.cid, sessionId: other.sid, settings: {} }
+        assert.equal((await executeBuiltinTool(other.db, ctx2, 'Read', { file_path: 'MAP.md' }, io)).is_error, false)
       } finally { other.cleanup() }
       const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
       const first = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
@@ -55,18 +55,19 @@ await (async () => {
     } finally { env.cleanup() }
   })
 
-  await test('READCACHE-3: phase transition out of explore resets read permission', async () => {
+  await test('READCACHE-3: phase transition out of explore preserves unified read cache', async () => {
     const env = mkEnv('explore')
     try {
       const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
       const first = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
       assert.equal(first.is_error, false)
-      // explore→diagnose requires an events row (workflow canTransition prerequisite)
-      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, 'explore')
+      // explore→diagnose requires evidence-backed exploration_complete event
+      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, JSON.stringify({ sufficient: true, files: ['MAP.md'] }))
       const advanced = setPhase(env.db, env.cid, 'diagnose', 'test')
       assert.equal(advanced, true, 'READCACHE-3: setPhase explore→diagnose must succeed with explore event present')
       const second = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
-      assert.equal(second.is_error, false)
+      assert.equal(second.is_error, true, 'READCACHE-3: duplicate read across explore→diagnose must be rejected by unified cache')
+      assert.match(second.content, /already read/i)
     } finally { env.cleanup() }
   })
 
@@ -77,7 +78,7 @@ await (async () => {
       await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
       const n1 = env.db.prepare(`SELECT COUNT(*) AS n FROM memories`).get().n
       assert.ok(n1 >= 1, 'READCACHE-5: first explore Read must ingest')
-      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, 'explore')
+      env.db.prepare(`INSERT INTO events(conversation_id, event_type, detail) VALUES (?, 'exploration_complete', ?)`).run(env.cid, JSON.stringify({ sufficient: true, files: ['MAP.md'] }))
       assert.equal(setPhase(env.db, env.cid, 'diagnose', 'test'), true)
       // Return through the legal diagnose -> explore edge; no test-side cache reset.
       assert.equal(setPhase(env.db,env.cid,'explore'),true)
@@ -100,6 +101,93 @@ await (async () => {
     } finally { env.cleanup() }
   })
 
-  console.log(`\n${passed} passed, ${failed} failed (RED)`)
+  await test('READCACHE-6 (#61): Grep discovery allows a later numbered Read across phases', async () => {
+    const env = mkEnv('explore')
+    try {
+      const name = 'WorldState.gd'
+      const lines = Array.from({ length: 900 }, (_, i) => `source line ${i + 1}`)
+      lines[704] = 'class FactionData:'
+      fs.writeFileSync(path.join(env.dir, name), lines.join('\n'))
+      const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
+      const read = (offset, limit) => executeBuiltinTool(env.db, ctx, 'Read', { file_path: name, offset, limit }, io)
+      assert.match((await read(0, 200)).content, /200\tsource line 200/)
+      env.db.prepare("INSERT INTO events(conversation_id,event_type,detail) VALUES (?,'exploration_complete',?)").run(env.cid, JSON.stringify({ sufficient: true, files: [name] }))
+      assert.equal(setPhase(env.db, env.cid, 'diagnose', 'test'), true)
+      const found = await executeBuiltinTool(env.db, ctx, 'Grep', { path: name, pattern: '^class FactionData:', output_mode: 'content' }, io)
+      assert.match(found.content, /:705:class FactionData:/)
+      const page = await read(700, 200)
+      assert.equal(page.is_error, false)
+      assert.match(page.content, /701\tsource line 701[\s\S]*705\tclass FactionData:[\s\S]*900\tsource line 900$/)
+      assert.match((await read(700, 200)).content, /already read/i)
+    } finally { env.cleanup() }
+  })
+
+  await test('READCACHE-7 (#61): shifted and wider ranges return their requested lines', async () => {
+    const env = mkEnv('diagnose')
+    try {
+      const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
+      fs.writeFileSync(path.join(env.dir, 'source.txt'), 'one\ntwo\nthree\nfour\nfive')
+      const read = (offset, limit) => executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'source.txt', offset, limit }, io)
+      assert.match((await read(0, 2)).content, /1\tone\n2\ttwo$/)
+      assert.match((await read(1, 2)).content, /2\ttwo\n3\tthree$/)
+      assert.match((await read(0, 4)).content, /1\tone[\s\S]*4\tfour$/)
+    } finally { env.cleanup() }
+  })
+
+  await test('READCACHE-8 (#61): a changed file can return the same range again', async () => {
+    const env = mkEnv('diagnose')
+    try {
+      const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
+      const file = path.join(env.dir, 'source.txt')
+      const read = () => executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'source.txt', offset: 0, limit: 1 }, io)
+      fs.writeFileSync(file, 'original\ntwo')
+      assert.match((await read()).content, /1\toriginal$/)
+      fs.writeFileSync(file, 'replacement\ntwo')
+      assert.match((await read()).content, /1\treplacement$/)
+      assert.match((await read()).content, /already read/i)
+    } finally { env.cleanup() }
+  })
+
+  for (const startWithOversizedRange of [false, true]) {
+    await test(`READCACHE-${startWithOversizedRange ? 10 : 9} (#61): late page after ${startWithOversizedRange ? 'truncated' : 'first'} read`, async () => {
+      const env = mkEnv('diagnose')
+      try {
+        const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
+        const body = 'EARLY_SENTINEL' + 'x'.repeat(1009) + '\n'
+        fs.writeFileSync(path.join(env.dir, 'large.txt'), body.repeat(1025) + 'LATE_SENTINEL\n')
+        const read = (offset, limit) => executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'large.txt', offset, limit }, io)
+        if (startWithOversizedRange) {
+          const large = await read(0, 1026)
+          assert.equal(large.is_error, false)
+          assert.match(large.content, /truncated/i)
+          assert.ok(!large.content.includes('LATE_SENTINEL'))
+          assert.ok(Buffer.byteLength(large.content) <= 1024 * 1024)
+          const repeated = await read(0, 1026)
+          assert.equal(repeated.is_error, false)
+          assert.match(repeated.content, /truncated/i)
+        }
+        const late = await read(1025, 1)
+        assert.equal(late.is_error, false)
+        assert.match(late.content, /1026\tLATE_SENTINEL$/)
+        assert.ok(!late.content.includes('EARLY_SENTINEL'))
+        assert.ok(Buffer.byteLength(late.content) <= 1024 * 1024)
+      } finally { env.cleanup() }
+    })
+  }
+
+  await test('READCACHE-11 (#61 / IJ-2): canonical alias duplicate read rejects before checking deleted file on disk', async () => {
+    const env = mkEnv('explore')
+    try {
+      const ctx = { cwd: env.dir, conversationId: env.cid, sessionId: env.sid, settings: {} }
+      const first = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: 'MAP.md' }, io)
+      assert.equal(first.is_error, false)
+      fs.rmSync(path.join(env.dir, 'MAP.md'))
+      const second = await executeBuiltinTool(env.db, ctx, 'Read', { file_path: './MAP.md' }, io)
+      assert.equal(second.is_error, true)
+      assert.equal(second.content, '[harness] already read: ./MAP.md')
+    } finally { env.cleanup() }
+  })
+
+  console.log(`\n${passed} passed, ${failed} failed`)
 })().catch(err => { console.error(err); process.exit(1) })
 if (failed > 0) process.exitCode = 1

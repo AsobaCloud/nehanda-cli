@@ -87,22 +87,32 @@ try {
     } finally { env.cleanup() }
   })
 
-  await test('T-54-5 (AC-3): diagnose and create_tests enforce saturation request budget of 20', async () => {
-    const env = mkEnv('diagnose')
+  await test('T-54-5 (AC-3): create_tests enforces saturation budget of 20; diagnose honors operator limit without fixed 20 ceiling', async () => {
+    const env = mkEnv('create_tests')
     try {
       const orchestrateMod = await import('../../lib/orchestrate.mjs')
       const checkPhaseRequestBudget = orchestrateMod.checkPhaseRequestBudget
       assert.equal(typeof checkPhaseRequestBudget, 'function', 'checkPhaseRequestBudget must be exported from orchestrate.mjs')
       const rt = { conversationId: env.cid, sessionId: env.sid, cwd: env.dir }
       for (let i = 0; i < 20; i++) {
-        const allowed = checkPhaseRequestBudget(env.db, rt, io, 'diagnose')
-        assert.equal(allowed.blocked, false, `Request ${i + 1} should be permitted`)
+        const allowed = checkPhaseRequestBudget(env.db, rt, io, 'create_tests')
+        assert.equal(allowed.blocked, false, `create_tests request ${i + 1} should be permitted`)
       }
-      const saturated = checkPhaseRequestBudget(env.db, rt, io, 'diagnose')
-      assert.equal(saturated.blocked, true, 'Request 21 must be blocked by saturation budget')
-      assert.equal(saturated.reason, 'diagnose_request_budget_exhausted')
+      const saturated = checkPhaseRequestBudget(env.db, rt, io, 'create_tests')
+      assert.equal(saturated.blocked, true, 'create_tests request 21 must be blocked by saturation budget')
+      assert.equal(saturated.reason, 'create_tests_request_budget_exhausted')
       const evt = env.db.prepare(`SELECT * FROM events WHERE conversation_id = ? AND event_type = 'saturation'`).get(env.cid)
       assert.ok(evt, 'Saturation event must be recorded in events table')
+
+      // Diagnose has no arbitrary 20 ceiling when operator limit is unset, but honors configured limit when set
+      const diagRt = { conversationId: env.cid, sessionId: env.sid, cwd: env.dir }
+      for (let i = 0; i < 22; i++) {
+        assert.equal(checkPhaseRequestBudget(env.db, diagRt, io, 'diagnose').blocked, false, 'diagnose should not enforce arbitrary 20-request ceiling')
+      }
+      const limitedRt = { conversationId: env.cid, sessionId: env.sid, cwd: env.dir, settings: { resource_limits: { max_diagnose_requests: 2 } } }
+      assert.equal(checkPhaseRequestBudget(env.db, limitedRt, io, 'diagnose').blocked, false)
+      assert.equal(checkPhaseRequestBudget(env.db, limitedRt, io, 'diagnose').blocked, false)
+      assert.equal(checkPhaseRequestBudget(env.db, limitedRt, io, 'diagnose').blocked, true)
     } finally { env.cleanup() }
   })
 } finally {

@@ -1,3 +1,4 @@
+import { diagnosisReport, issueReport } from '../fixtures/sdlcAcceptance.mjs'
 /**
  * #46 (AC-6..AC-9): create_issue must attempt GitHub FIRST and fall back to a
  * tracked `.issues/NNNN-*.md` artifact only when the directory is not a git
@@ -45,7 +46,7 @@ function withGhBin(bin, fn) {
 }
 
 function bootstrap(f) {
-  f.event('diagnosis_recorded', { diagnosis: 'LIFO replay drops the oldest queued frame at capacity' })
+  f.event('diagnosis_recorded', { status: 'confirmed', diagnosis: 'LIFO replay drops the oldest queued frame at capacity' })
   assert.equal(setPhase(f.db, f.cid, 'create_issue'), true)
 }
 
@@ -61,7 +62,7 @@ exit 0
 `)
     bootstrap(f)
     const io = captureIo()
-    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, '[CURRENT PHASE: CREATE_ISSUE]\nLIFO replay drops the oldest frame\n'))
+    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, issueReport('LIFO replay drops the oldest frame')))
     assert.equal(ok, true)
 
     const issue = JSON.parse(f.rows('issue_created')[0].detail)
@@ -96,7 +97,7 @@ exit 0
 `)
     bootstrap(f)
     const io = captureIo()
-    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, '[CURRENT PHASE: CREATE_ISSUE]\nQueue overflow corrupts the tail frame\n'))
+    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, issueReport('Queue overflow corrupts the tail frame')))
     assert.equal(ok, true)
     assert.equal(fs.existsSync(calls), false, 'gh must not be invoked outside a git repository')
 
@@ -123,7 +124,7 @@ exit 0
 `)
     bootstrap(f)
     const io = captureIo()
-    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, '[CURRENT PHASE: CREATE_ISSUE]\nFrame tail corrupted on overflow\n'))
+    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, issueReport('Frame tail corrupted on overflow')))
     assert.equal(ok, true)
 
     const issue = JSON.parse(f.rows('issue_created')[0].detail)
@@ -208,11 +209,11 @@ if [ "$1" = "issue" ]; then echo "https://github.com/acme/widgets/issues/77"; ex
 exit 0
 `)
     const io = captureIo()
-    assert.equal(await withGhBin(bin, () => diagnoseGate(f.db, f.rt, io, 'LIFO replay drops the oldest frame')), true)
+    assert.equal(await withGhBin(bin, () => diagnoseGate(f.db, f.rt, io, diagnosisReport(f.db, f.sid, 'LIFO replay drops the oldest frame'))), true)
     assert.equal(getPhase(f.db, f.cid), 'create_issue')
     assert.ok(io.lines.some((l) => /create_issue/i.test(l)), 'entering phase 3 must be visible to the operator')
 
-    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, '[CURRENT PHASE: CREATE_ISSUE]\nLIFO replay drops the oldest frame\n'))
+    const ok = await withGhBin(bin, () => createIssueGate(f.db, f.rt, io, issueReport('LIFO replay drops the oldest frame')))
     assert.equal(ok, true)
     const issue = JSON.parse(f.rows('issue_created')[0].detail)
     assert.equal(issue.backend, 'github')

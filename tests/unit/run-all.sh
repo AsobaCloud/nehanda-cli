@@ -35,6 +35,7 @@ run node tests/unit/test-permission-reuse-behavioral.mjs
 run node tests/unit/test-jev-state-durability-behavioral.mjs
 run node tests/unit/test-jev-negative-observation-behavioral.mjs
 run node tests/unit/test-diagnose-phase-gate-behavioral.mjs
+run node tests/unit/issue63_diagnosis_contract_behavioral.mjs
 run node tests/unit/test-create-issue-phase-gate-behavioral.mjs
 run node tests/unit/test-red-before-plan-hitl-behavioral.mjs
 run node tests/unit/test-plan-gate-empty-retry.mjs
@@ -51,6 +52,7 @@ run node tests/unit/test-setphase-validation.mjs
 run node tests/unit/test-acceptance-runner-behavioral.mjs
 run node tests/unit/test-mock-llm-server-behavioral.mjs
 run node tests/unit/test-structured-test-evidence-behavioral.mjs
+run node tests/unit/test-sdlc-evidence-gates-behavioral.mjs
 run node tests/unit/test-block-notice-behavioral.mjs
 run python3 tests/unit/tui_usability_behavioral.py --without-sandbox
 printf 'Unit suites failed: %s\n' "$failed"

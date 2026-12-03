@@ -9,6 +9,33 @@ import { executeBuiltinTool } from '../../lib/tools.mjs'
 import {captureTestExecution} from '../../lib/workflow.mjs'
 import { createTestsGate } from '../../lib/orchestrate.mjs'
 import { setLayaPredictOverride, clearLayaPredictOverride } from '../../lib/laya.mjs'
+import { appendEntry, makeToolResultPayload } from '../../lib/transcript.mjs'
+
+export function diagnosisReport(db, sessionId, cause) {
+  const evidence = 'Boundary probe returned false at the documented inclusive limit.'
+  appendEntry(db, sessionId, 'tool_result', makeToolResultPayload('boundary-probe', evidence, false))
+  return `## Observed Behavior
+The boundary probe rejects equality.
+## Expected Behavior
+The inclusive boundary admits equality.
+## Root Cause
+${cause}
+## Evidence
+- ${evidence}`
+}
+
+export function issueReport(title) {
+  return `[CURRENT PHASE: CREATE_ISSUE]
+Title: ${title}
+## Observed Behavior
+${title}.
+## Expected Behavior
+The operation preserves the documented boundary behavior.
+## Evidenced Diagnosis
+See confirmed boundary diagnosis.
+## Acceptance Criteria
+- Equal input passes the boundary check.`
+}
 
 export function fixture(label, phase = 'idle', projectContext = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `acceptance-${label}-`))

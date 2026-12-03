@@ -28,7 +28,7 @@ import { applyMcpConfig, loadMcpConfig, writeGlobalMcpConfig, readGlobalMcpConfi
 import { getMcpServer, closeAllMcpServers, listMcpServers, mcpListResources } from '../lib/mcp.mjs'
 import { invalidateMcpToolCache } from '../lib/tools.mjs'
 import { saveOpenAiCompatKey, resolveOpenAiCompatKey, saveSecureCredentials, resolveZhipuApiKey } from '../lib/auth.mjs'
-import { TOOL_VERBS, verbForTool, summarizeToolArgs, formatToolResultSuffix, formatToolResult, maskSecretAnswer, redactSensitiveCommand, formatBlockNotice } from '../lib/ui.mjs'
+import { TOOL_VERBS, verbForTool, summarizeToolArgs, formatToolResultSuffix, formatToolResult, formatToolCallCard, maskSecretAnswer, redactSensitiveCommand, formatBlockNotice } from '../lib/ui.mjs'
 import {
   PICKER_THRESHOLD,
   createAskIdSequencer,
@@ -272,7 +272,8 @@ function Spinner({ label }) {
   const verb = (!label || label === 'Thinking')
     ? TOOL_VERBS[Math.floor(frame / 5) % TOOL_VERBS.length]
     : label
-  return e(Box, { marginLeft: 1 }, e(Text, { color: BRAND.accent }, SPINNER_FRAMES[frame % SPINNER_FRAMES.length] + ' '), e(Text, { dimColor: true }, verb + '…'))
+  const suffix = (verb.endsWith('…') || verb.endsWith('...')) ? '' : '…'
+  return e(Box, { marginLeft: 1 }, e(Text, { color: BRAND.accent }, SPINNER_FRAMES[frame % SPINNER_FRAMES.length] + ' '), e(Text, { dimColor: true }, verb + suffix))
 }
 function SlashMenu({ filter, selected = -1 }) {
   const matches = filterSlashAutocomplete(filter)
@@ -575,10 +576,16 @@ function App({ bridge }) {
       setIsLoading(v)
       if (!v) { setSpinLabel(null); lastSpinLabelRef.current = null }
     }
-    // #23: Don't save 'Thinking' to lastSpinLabelRef — it's the generic sentinel
-    // that triggers TOOL_VERBS rotation in the Spinner component. Saving it
-    // defeats the fallback when the orchestrator sends 'Thinking' between iterations.
-    bridge.updateSpinner  = text => { if (text !== null && text !== 'Thinking') lastSpinLabelRef.current = text; setSpinLabel(text) }
+    // #23: Don't save 'Thinking' or transient '(N tokens)…' counters to lastSpinLabelRef —
+    // 'Thinking' triggers TOOL_VERBS rotation in the Spinner component, and token counters
+    // belong only to the active generation turn, not sticky fallback labels.
+    bridge.updateSpinner  = text => {
+      const isTransientCounter = /\(\d+ tokens\)…?$/.test(String(text)) // e.g. Thinking (N tokens)…
+      if (text !== null && text !== 'Thinking' && !isTransientCounter) {
+        lastSpinLabelRef.current = text
+      }
+      setSpinLabel(text)
+    }
     // HP-1a (#10): unique id per question — AskPrompt is keyed by it, so every
     // new wizard question remounts with an EMPTY input (no key carry-over).
     // opts.secret → the persisted transcript line is masked (HP-1b).
@@ -1032,6 +1039,7 @@ const runtimeSettings = {
 applyMcpConfig(runtimeSettings, process.cwd())
 
 bridge.onSubmit = async (text) => {
+  bridge.updateSpinner('Analyzing')
   const shown = redactSensitiveCommand(text)
   if (shown === text && bridge.inputHistory.at(-1) !== text) {
     bridge.inputHistory = [...bridge.inputHistory.slice(-99), text]
@@ -1040,7 +1048,6 @@ bridge.onSubmit = async (text) => {
   if (text.startsWith('/')) { await handleCommand(text, bridge); return }
 
   bridge.setLoading(true)
-  bridge.updateSpinner('Analyzing')
   if (inkAppInstance && typeof inkAppInstance.rerender === 'function') {
     inkAppInstance.rerender(e(App, { bridge }))
   }
@@ -1116,14 +1123,14 @@ bridge.onSubmit = async (text) => {
         lastToolArgs.set(name, args)
         toolStarts.set(name, Date.now())
         const summary = summarizeToolArgs(name, args)
-        bridge.addMessage({ role: 'system', text: `  ⚙ ${name}${summary ? `(${summary})` : ''}` })
         bridge.updateSpinner(verbForTool(name) + (summary ? ' ' + summary : ''))
       },
       onToolResult(name, c, err) {
         if (aborted) return
-        const preview = String(c || '').slice(0, 120).replace(/\n/g, ' ')
-        const suffix = formatToolResultSuffix(name, c, { startedAt: toolStarts.get(name), args: lastToolArgs.get(name) })
-        bridge.addMessage({ role: 'system', text: formatToolResult(name, String(c || ''), err, { preview }) + suffix })
+        const start = toolStarts.get(name)
+        const duration = start ? Date.now() - start : null
+        const args = lastToolArgs.get(name) || {}
+        bridge.addMessage({ role: 'system', text: formatToolCallCard(name, args, c, err, duration) })
         bridge.updateSpinner(null)
       },
     }

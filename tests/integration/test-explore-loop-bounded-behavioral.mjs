@@ -154,15 +154,15 @@ function exploreRequestCount(mockServer) {
 // Each case has independent setup/cleanup; one RED must not hide another.
 const {default:test}=await import('node:test')
 for(const [id,count] of [['HP-1',10],['HP-3',10],['HP-ADV',21]]){
- test(`${id}: repeated canonical reads converge within <=2 attempts and <=4 requests`,async()=>{
+ test(`${id}: repeated canonical reads converge within <=2 attempts and <=4 requests without auto-handoff when insufficient`,async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'bounded-'))
   try{
    const result=await runScenario({tmpRoot:root,convId:'conv-'+id,sessId:'sess-'+id,queueCount:count,strictAssertions:false})
    assert.equal(result.successfulReads,1)
    assert.ok(result.readAttempts<=2,`MAP attempts: ${result.readAttempts}; limit 2`)
    assert.ok(result.exploreRequests<=4,`explore requests: ${result.exploreRequests}; limit 4`)
-   assert.equal(result.phaseAtRunEnd,'diagnose')
-   assert.equal(result.handoffSeen,true)
+   assert.equal(result.phaseAtRunEnd,'explore','AC-E3: insufficient repeated MAP must remain in explore, not auto-handoff')
+   assert.equal(result.handoffSeen,false,'AC-E3: must not auto-handoff without sufficient evidence')
    assert.ok(result.mapMemories>=1)
   }finally{fs.rmSync(root,{recursive:true,force:true})}
  })

@@ -2,6 +2,8 @@
 
 Reference document for key architectural decisions, module contracts, and follow-on work. Updated alongside code changes.
 
+The [SDLC architecture](sdlc-architecture.md) documents diagnosis, issue publication, test-directory authorization, and structured RED evidence (#59).
+
 ---
 
 ## Laya System-1 Integration (#4)
@@ -328,13 +330,38 @@ Behavioral proof: `tests/unit/sandbox_os_behavioral.mjs` (`SBX-OS-1` through `SB
 
 Phase vocabulary is owned by `lib/workflow.mjs`: idle → explore → diagnose → create_issue → create_tests → planning → implement → verify → safety → confirm_fix → done. Only protected legal edges advance state; completion acknowledges reset and returns to idle.
 
-- **Gate owner:** `lib/orchestrate.mjs` coordinates diagnosis, issue creation, RED, plan approval, implementation, GREEN, safety and final approval. `canTransition` enforces the same prerequisites for direct transitions. Approval defaults to denial when no operator-input capability exists.
+- **Gate owner:** `lib/orchestrate.mjs` and `lib/sdlc-evidence.mjs` coordinate exploration sufficiency (Laya/JEV-Mem + source grounding), authoritative vs dispatched evidence manifests, grounded diagnosis validation, autonomous progress/stagnation recovery, issue creation, RED, plan approval, implementation, GREEN, safety and final approval. `canTransition` (`lib/workflow.mjs`) enforces task-cycle-scoped prerequisites including evidence-backed `exploration_complete` (`sufficient: true` with files/sources). Approval defaults to denial when no operator-input capability exists.
 - **Tool admission:** `filterToolsByPhase` applies `planningGateDeniesTool` to native schemas and manual tool instructions, while preserving the exact Read/Glob/Grep explore allowlist and empty planning schemas. `executeToolUses` returns the builtin phase denial before permission prompts or execution activity. Its admitted dispatch owns `onToolStart`; response parsing/streaming does not announce execution. Ordinary idle document chat remains available. Behavioral proof: `tests/unit/phase-tool-admission_behavioral.mjs` covers both provider loops, native/manual calls, all canonical phase schemas, permission overrides, and authorized Bash execution.
 - **Evidence owner:** `schema.sql` and `lib/store.mjs` define/migrate schema v4. `test_executions` stores real test execution identities, statuses, test/source hashes and coverage artifacts. `lib/workflow.mjs` captures/validates that provenance; the original qualifying RED and current matching GREEN remain distinct. History lacking provenance cannot authorize a new lifecycle.
 - **Safety owner:** `lib/safety-gate.mjs` executes the three named checkers and records a common run identity and source snapshot. Latest named outcomes control the boundary. `lib/branch-coverage-collector.mjs` requires the original regression, an executed coverage run, and matching report/test/source identities. The inclusive threshold is 70%.
-- **Explore state owner:** `lib/explore.mjs` owns canonical read/negative-search caches and shared report discovery. Both existing `resetExploreReadCache` exports delegate to this owner. Legal reentry/completion clears only transient state. `lib/tools.mjs` automatically ingests actual Read/Grep/Glob results into Jev-Mem and caches duplicate reads for `explore`, `diagnose`, and `create_tests` phases. Each phase uses an isolated cache keyed by `conversationId:phase` so a file read in `diagnose` does not block a first read of the same file in `create_tests`. Write/Edit operations evict the affected path from the read cache so subsequent reads see updated content.
-- **Loop owner:** both provider loops in `lib/orchestrate.mjs` enforce loop budgets via `checkPhaseRequestBudget()`. Duplicate MAP exploration stays within two attempts/four requests. A 20-request hard ceiling is applied independently to `explore`, `diagnose`, and `create_tests`: request twenty-one in any of those phases is blocked and the phase is saturated. Handoffs pin discovered paths and enter diagnose with diagnosis instructions.
+- **Explore state owner:** `lib/explore.mjs` owns the conversation-scoped Read and negative-search caches and shared report discovery. Both `resetExploreReadCache` exports delegate to this owner. Legal reentry and completion clear transient state. During `explore`, `diagnose`, and `create_tests`, `lib/tools.mjs` suppresses exact completed Read ranges for the current file version and checks cached entries before `not found` on deleted aliases (`#61` / `IJ-2`). Read applies its response cap to the requested numbered lines. Truncated ranges remain eligible for later requests. See [Exploration and context](sdlc-architecture.md#exploration-and-context).
+- **Loop & evidence owner (#59):** `lib/orchestrate.mjs` and `lib/sdlc-evidence.mjs` remove the fixed 20-request ceiling and forced stagnation handoff from `explore`, retain all `Read` `{offset, limit, version}` ranges plus `Grep`/`Glob`/MCP evidence without 3k/6k caps, persist the post-compaction `diagnose_dispatch_manifest`, validate causal grounding via Laya System-1, and govern diagnosis recovery via progress/stagnation detection (honoring operator-configured `resource_limits` without authorizing completion). `create_tests` retains its 20-request `checkPhaseRequestBudget()` ceiling.
 - **CLI owner:** pipe-mode `/done` in `bin/agent.mjs` checks protected completion before staging/commit and derives the issue reference from the approved plan. `/test` dispatches through the governed lifecycle.
 - **Migration:** a stored legacy `test` phase becomes `create_tests` without prior implementation or `verify` otherwise; resume normalization handles already-open conversations too.
 
-Behavioral proof: `tests/integration/acceptance-36-37-manifest.mjs` and `tests/acceptance-36-37.md`. Store migration regressions additionally prove historical row preservation and idempotent v3→v4 upgrades. Socket and live-provider checks are separate from deterministic provider-boundary fixtures.
+Behavioral proof: `tests/integration/acceptance-36-37-manifest.mjs`, `tests/acceptance-36-37.md`, `tests/integration/test-explore-evidence-sufficiency_behavioral.mjs`, `tests/integration/test-evidence-handoff_behavioral.mjs`, `tests/integration/test-diagnosis-validation_behavioral.mjs`, `tests/unit/test-diagnose-phase-receives-evidence_behavioral.mjs`, and `tests/unit/test-diagnose-gate-validation_behavioral.mjs`. Store migration regressions additionally prove historical row preservation and idempotent v3→v4 upgrades. Socket and live-provider checks are separate from deterministic provider-boundary fixtures.
+
+---
+
+## Jupyter Notebook MCP SDLC & Jev-Mem Integration (#57)
+
+Datalayer's Jupyter MCP server (`jupyter-mcp-server@latest`) integrates into Nehanda CLI's 11-step SDLC and Jev-Mem cognitive plane:
+
+- **SDLC Tool Admission & Gating (`lib/workflow.mjs`, `lib/tools.mjs`, `lib/orchestrate.mjs`):**
+  - Mutating MCP tools (`insert_cell`, `edit_cell_source`, `overwrite_cell_source`, `move_cell`, `delete_cell`) and execution MCP tools (`execute_cell`, `execute_code`, `insert_execute_code_cell`) are classified via `isMcpMutatingTool` and `isMcpExecutionTool`.
+  - In `explore`: read-only MCP tools (`read_notebook`, `read_cell`, `list_notebooks`, `list_kernels`) are permitted via `isExplorePermittedTool`. Mutating and execution MCP tools are rejected.
+  - In `diagnose`, `create_issue`, `planning`, `confirm_fix`, and `done`: all mutating and execution MCP tools are denied by `planningGateDeniesTool`.
+  - In `create_tests`: cell editing and test execution are permitted.
+  - In `implement`: cell mutation tools are permitted; execution is denied.
+  - In `verify` and `safety`: cell execution tools are permitted for regression verification; cell mutation is denied.
+- **Jev-Mem Ingestion (`lib/tools.mjs`):**
+  - `toolMcpInvoke` automatically calls `ingestObservation` for successful MCP calls in active knowledge-gathering phases (`explore`, `diagnose`, `create_tests`, `verify`) with `provenance: "${phase}_mcp"`, persisting cell structures, error traces, and entities to the memory graph.
+- **Test Evidence Capture (`lib/workflow.mjs`):**
+  - `captureTestExecution` and `testFilesForCommand` recognize notebook test executions (`mcp__jupyter__execute_cell` / `.ipynb` in `tests/`).
+  - Error and traceback outputs record RED evidence; zero-error executions record GREEN evidence in `test_executions` and `events`.
+- **System-1 Task Intent & Guidance (`lib/laya.mjs`, `lib/orchestrate.mjs`):**
+  - Intent questions and heuristics classify notebook tasks into `notebook_research`.
+  - `DOMAIN_CONTEXT_NOTES` injects system prompt instructions guiding the assistant to use `mcp__jupyter__*` tools rather than raw text editing of `.ipynb` files.
+
+Behavioral proof: `tests/unit/issue57_jupyter_mcp_sdlc_behavioral.mjs` (AC-1 through AC-5).
+
