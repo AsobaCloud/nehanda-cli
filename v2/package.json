@@ -1,0 +1,13 @@
+{
+  "name": "@asobacloud/nehanda-v2",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": { "nehanda-v2": "./bin/cli.mjs" },
+  "scripts": { "test": "node --test tests/" },
+  "dependencies": {
+    "ink": "^19.2.4",
+    "react": "^19.2.4",
+    "better-sqlite3": "^11.10.0",
+    "@anthropic-ai/sdk": "^0.39.0"
+  }
+}
