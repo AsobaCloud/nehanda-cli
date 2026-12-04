@@ -4,10 +4,10 @@ import fs from 'node:fs'
 import { Controller } from '../lib/controller.mjs'
 import { attachApp } from '../app.mjs'
 
-test('v2 app reuses the existing nehanda TUI (startApp import from lib/app.mjs)', () => {
-  const src = fs.readFileSync(new URL('../app.mjs', import.meta.url), 'utf8')
-  assert.ok(src.includes("from '../lib/app.mjs'"), 'v2/app.mjs must import startApp from the existing TUI module')
-  assert.ok(src.includes('startApp'), 'v2/app.mjs must call startApp')
+test('v2 bin cli launches the nehanda TUI (bin/nehanda-ui.mjs)', () => {
+  const src = fs.readFileSync(new URL('../bin/cli.mjs', import.meta.url), 'utf8')
+  assert.ok(src.includes('../../bin/nehanda-ui.mjs'), 'v2/bin/cli.mjs must launch the nehanda TUI at bin/nehanda-ui.mjs')
+  assert.ok(!src.includes("from '../app.mjs'"), 'v2/bin/cli.mjs must not route through v2/app.mjs')
 })
 
 test('attachApp maps phase and inference records to the bridge handle', async () => {

@@ -89,3 +89,7 @@ The new CLI v2, located in folder `v2/` in this repository, shall:
 | WG-12 | `v2/tests/issue66-wg-12.behavioral.mjs` |
 | WG-13 | `v2/tests/issue66-wg-13.behavioral.mjs` |
 
+
+## Correction (v2 launch TUI)
+
+Status correction recorded after operator instruction: the v2 launch entry (`v2/bin/cli.mjs`) must use the nehanda TUI — `bin/nehanda-ui.mjs` (the Ink TUI launched by the `nehanda` command) — not the `lib/app.mjs` `startApp` TUI. `v2/bin/cli.mjs` must launch `bin/nehanda-ui.mjs`; the previous routing through `v2/app.mjs` `main()` (which imported `startApp` from `../lib/app.mjs`) is superseded for the launch path.
