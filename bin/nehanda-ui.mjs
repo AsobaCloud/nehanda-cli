@@ -16,6 +16,9 @@ import { fileURLToPath } from 'node:url'
 
 // ── In-process engine imports (direct, single-repo) ──────────
 import { runUserTurn } from '../lib/orchestrate.mjs'
+import { anthropicToolDefinitions, executeBuiltinTool } from '../lib/tools.mjs'
+import { createController } from '../v2/lib/controller.mjs'
+import { createOpenAICompatProvider as createV2Provider } from '../v2/lib/providers/openai.mjs'
 import { loadInstructions } from '../lib/instructions.mjs'
 import { modelConfigFromAgent } from '../lib/modelConfig.mjs'
 import { runConfigureWizard } from '../lib/configureProvider.mjs'
@@ -68,7 +71,7 @@ const BRAND = {
 
 // ── Config paths ─────────────────────────────────────────────
 const NEHANDA_DIR   = path.join(os.homedir(), '.config', 'nehanda')
-const NEHANDA_DB    = path.join(NEHANDA_DIR, 'ona-session.db')
+const NEHANDA_DB    = path.join(NEHANDA_DIR, process.env.NEHANDA_V2 === '1' ? 'ona-v2-session.db' : 'ona-session.db')
 const AGENTS_JSON   = path.join(NEHANDA_DIR, 'agents.json')
 const SPLASH_SEEN   = path.join(NEHANDA_DIR, '.splash-seen')
 const LAUNCH_CWD    = process.cwd()
@@ -1135,7 +1138,36 @@ bridge.onSubmit = async (text) => {
       },
     }
 
-    await runUserTurn(sessionDb, rt, text, io)
+    if (process.env.NEHANDA_V2 === '1') {
+      const v2 = createController({
+        tools: anthropicToolDefinitions().filter(tool => ['Read', 'Glob', 'Grep'].includes(tool.name)).map(tool => ({
+          name: tool.name, description: tool.description, schema: tool.input_schema,
+          async execute(args) {
+            io.onToolStart(tool.name, args)
+            const result = await executeBuiltinTool(sessionDb, rt, tool.name, args, io)
+            io.onToolResult(tool.name, result.content, result.is_error)
+            return result
+          },
+        })),
+        provider: createV2Provider({
+          baseUrl: modelConfig.base_url,
+          apiKey: modelConfig.api_key,
+          model: modelConfig.custom_model_name || agent?.model,
+          signal: controller.signal,
+        }),
+        onPhase: phase => io.println(`Entering ${phase} phase.`),
+        onMessage: message => io.write(message),
+        onToolStart: io.onToolStart,
+        onToolResult: io.onToolResult,
+        db: sessionDb,
+        sessionId: bridge.convId,
+        conversationId: bridge.convId,
+      })
+      controller.signal.addEventListener('abort', () => v2.cancel(), { once: true })
+      await v2.startRun(text)
+    } else {
+      await runUserTurn(sessionDb, rt, text, io)
+    }
 
     if (aborted) { const e = new Error('abort'); e.name = 'AbortError'; throw e }
 

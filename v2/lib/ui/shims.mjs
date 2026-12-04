@@ -6,3 +6,4 @@ export function render() {}
 export function createOpenAICompatProvider() {}
 export function startApp() {}
 export function originalRecord() {}
+export function ingestObservation() {}

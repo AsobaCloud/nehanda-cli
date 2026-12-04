@@ -93,3 +93,11 @@ The new CLI v2, located in folder `v2/` in this repository, shall:
 ## Correction (v2 launch TUI)
 
 Status correction recorded after operator instruction: the v2 launch entry (`v2/bin/cli.mjs`) must use the nehanda TUI — `bin/nehanda-ui.mjs` (the Ink TUI launched by the `nehanda` command) — not the `lib/app.mjs` `startApp` TUI. `v2/bin/cli.mjs` must launch `bin/nehanda-ui.mjs`; the previous routing through `v2/app.mjs` `main()` (which imported `startApp` from `../lib/app.mjs`) is superseded for the launch path.
+
+## Correction 2 (nehanda TUI runs the v2 System-1/System-2 architecture)
+
+Follow-up correction recorded after operator instruction ("run the full system1/system2 architecture ... in the nehanda TUI"): when launched via the v2 entry, the nehanda TUI (`bin/nehanda-ui.mjs`) must run the v2 architecture. Concretely:
+- `v2/bin/cli.mjs` sets `process.env.NEHANDA_V2 = '1'` and imports `bin/nehanda-ui.mjs`.
+- `bin/nehanda-ui.mjs` checks `NEHANDA_V2 === '1'`: it builds a v2 `createController` (from `v2/lib/controller.mjs`) with tools filtered to Read/Glob/Grep, a v2 OpenAI-compatible provider (from `v2/lib/providers/openai.mjs`) using the nehanda model config, `db: sessionDb`, `sessionId`/`conversationId` from the bridge, `onPhase`/`onMessage`/`onToolStart`/`onToolResult` wired to the nehanda TUI io callbacks, and `controller.signal` abort → `v2.cancel()`.
+- Supporting v2 lib changes: `v2/lib/loop.mjs` (phase-specific explore system message; assistant tool-call message before tool results; `onObservation` hook), `v2/lib/context.mjs` (evidence-grounded Diagnose system message), `v2/lib/controller.mjs` (db event recording, `ingestObservation` on explore tool results, completion-limit guards, no early return on cancelled explore), `v2/lib/providers/openai.mjs` (request `signal`, `max_tokens`, tool schema passthrough; HTTP error detail), `v2/lib/ui/shims.mjs` (declare `ingestObservation` for the JS safety checker registry).
+- WG-13 re-verified: `v2/lib/providers/openai.mjs` rewritten without `?.`/`??`; the object spread in `v2/lib/controller.mjs` removed; all v2 .mjs production files remain free of regex literals / `new RegExp` / .match(/.replace(/.search(, `?.`, `??`, shebang, `catch {}`, destructuring params.
