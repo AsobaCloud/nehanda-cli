@@ -635,6 +635,11 @@ export class Controller {
     ]
     let tools, instruction, next
     let stop = false
+    // Evidence-based: on a prose (no-tool-call) retry, force the phase's finishing
+    // tool via tool_choice (OpenAI structured-outputs / Anthropic tool-use guidance;
+    // verified supported by the configured provider). create_issue accepts either
+    // UseIssue or DraftIssue, so it forces "required" (any tool).
+    let toolChoice = null
     if (phase === 'create_issue') {
       const reconciled = await this.reconcileIssueAttempt(this.github)
       if (reconciled || (issue && issue.verified)) {
@@ -651,6 +656,7 @@ export class Controller {
       ]
       instruction = 'Register an issue only if the original task and diagnosis support a specific engineering change. If the task is informational or evidence is insufficient, explain the blocker and stop. Never invent a defect, issue number or source.'
       next = 'create_tests'
+      toolChoice = { type: 'required' }
     } else if (phase === 'create_tests') {
       tools = [...readTools, ...edits, action('RunTests', 'Execute the behavioral test command and capture actual RED', { command: string }, async ({ command }) => {
         if (!testEvidence.prepareTestEvidenceCommand(command).runner) throw new Error('Use a supported behavioral test runner.')
@@ -660,6 +666,7 @@ export class Controller {
       })]
       instruction = 'Write and execute a real behavioral regression for the recorded issue. Return genuine assertion RED before production changes.'
       next = 'planning'
+      toolChoice = { type: 'function', function: { name: 'RunTests' } }
     } else if (phase === 'planning') {
       const scenarios = { type: 'array', items: { type: 'object', properties: { given: string, when: string, then: string }, required: ['given', 'when', 'then'] } }
       tools = [action('SubmitPlan', 'Present the exact implementation plan for operator approval', { title: string, files: strings, functions: strings, scenarios, testMapping: strings }, async plan => {
@@ -668,6 +675,7 @@ export class Controller {
       })]
       instruction = 'Present the smallest issue-bound plan, including exact files, functions, Given-When-Then cases and the original regression mapping.'
       next = 'implement'
+      toolChoice = { type: 'function', function: { name: 'SubmitPlan' } }
     } else if (phase === 'implement') {
       tools = [...readTools, ...edits, action('FinishImplementation', 'Record the production changes for verification', {}, () => {
         this.completeImplementation()
@@ -676,6 +684,7 @@ export class Controller {
       })]
       instruction = 'Apply the approved plan to its authorized production files. Finish only after making the required changes.'
       next = 'verify'
+      toolChoice = { type: 'function', function: { name: 'FinishImplementation' } }
     } else return false
 
     const red = workflow.getOriginalRedEvidence(this.db, this.conversationId)
@@ -683,17 +692,33 @@ export class Controller {
       { role: 'system', content: instruction },
       { role: 'user', content: JSON.stringify({ task, diagnosis: diagnosis && diagnosis.content, issue, red: red && red.command, plan: latestEvent(this.db, this.conversationId, 'plan') }) },
     ]
-    const outcome = await loop.runAgentLoop({
-      task, initialMessages, permittedTools: tools, provider: this.provider, isCancelled: () => this.cancelRequested,
-      shouldStop: () => stop || this.cancelRequested,
-      inputByteBudget: this.contextTokens - this.outputTokens - 2048,
-      onObservation: result => {
-        this.record(Object.assign({}, result, { type: 'phase_tool', phase }))
-        if (result.result && result.result.is_error && this.onMessage) this.onMessage(result.result.content)
-        if (result.tool === 'RunTests' && result.result && result.result.output && this.onMessage) this.onMessage(result.result.output)
-      },
-    })
-    if (this.cancelRequested || outcome.cancelled) return false
+    // A work phase must not give up after a single prose (no-tool-call) response:
+    // the model may narrate the required fields without emitting the tool. Re-prompt
+    // with a corrective turn (bounded) so the phase can advance, mirroring explore's
+    // requireObservation loop. Only a genuine exhausted-retry blocker returns false.
+    let outcome = null
+    let messages = initialMessages
+    for (let attempt = 0; attempt < 3; attempt++) {
+      outcome = await loop.runAgentLoop({
+        task, initialMessages: messages, permittedTools: tools, provider: this.provider, isCancelled: () => this.cancelRequested,
+        shouldStop: () => stop || this.cancelRequested,
+        toolChoice: attempt > 0 ? toolChoice : undefined,
+        inputByteBudget: this.contextTokens - this.outputTokens - 2048,
+        onObservation: result => {
+          this.record(Object.assign({}, result, { type: 'phase_tool', phase }))
+          if (result.result && result.result.is_error && this.onMessage) this.onMessage(result.result.content)
+          if (result.tool === 'RunTests' && result.result && result.result.output && this.onMessage) this.onMessage(result.result.output)
+        },
+      })
+      if (outcome.cancelled || stop) break
+      // Reaching here with !stop means the loop returned a no-tool-call response
+      // (a tool call that does not finish keeps the loop running), so re-prompt.
+      messages = messages.concat(
+        { role: 'assistant', content: (outcome.response && outcome.response.content) || '' },
+        { role: 'user', content: 'You must complete this phase by calling the required tool (' + tools.map(t => t.name).join(', ') + '). Do not reply in prose only; emit the tool call now.' },
+      )
+    }
+    if (outcome.cancelled) return false
     if (!stop) {
       if (this.onMessage) this.onMessage((outcome.response && outcome.response.content) || ('No qualifying result for ' + phase + '.'))
       return false

@@ -20,6 +20,7 @@ export function createOpenAICompatProvider(options) {
         max_tokens: options.maxTokens || 4096,
         tools: toolDefs.length > 0 ? toolDefs : undefined
       }
+      if (args.toolChoice) body.tool_choice = args.toolChoice
       if (observer.onExchange) await observer.onExchange({ type: 'model_request', body })
       const res = await fetch(baseUrl + '/chat/completions', {
         method: 'POST',

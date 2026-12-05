@@ -28,7 +28,7 @@ export async function runAgentLoop(options) {
       return { response: null, observations: observations, cancelled: true }
     }
     const requestMessages = options.inputByteBudget ? fitExploreMessages(messages, options.inputByteBudget) : messages
-    const result = await provider.invoke({ messages: requestMessages, tools: permittedTools })
+    const result = await provider.invoke({ messages: requestMessages, tools: permittedTools, toolChoice: options.toolChoice })
     if (result.error) throw new Error(result.error)
     if (!result.toolCalls || result.toolCalls.length === 0) {
       if (options.requireObservation && agentObservations === 0) {
