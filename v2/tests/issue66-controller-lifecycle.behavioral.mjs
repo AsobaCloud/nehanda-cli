@@ -33,8 +33,10 @@ test('Controller setPhase invokes onPhase when a callback is provided', () => {
   assert.equal(controller.phase, 'explore')
 })
 
-test('Controller setPhase tolerates a missing onPhase callback', () => {
+test('Controller setPhase tolerates a missing onPhase callback', async () => {
   const controller = new Controller({ provider: makeProvider([]) })
+  // The canonical machine only moves idle -> explore -> diagnose (docs/sdlc-architecture.md).
+  await controller.beginTask('task')
   controller.setPhase('diagnose')
   assert.equal(controller.phase, 'diagnose')
   assert.equal(controller.onPhase, undefined)
@@ -62,29 +64,37 @@ test('Given a cancelled Controller, When startRun runs, Then the explore loop re
   const response = await controller.startRun('task')
   assert.equal(response, null)
   const state = controller.getState()
-  assert.equal(state.phase, 'diagnose')
+  // The task was begun and stays available; no model call is made after cancellation.
+  assert.equal(state.phase, 'explore')
+  assert.ok(state.records.some((r) => r.type === 'task' && r.task === 'task'))
+  assert.equal(controller.cancelRequested, true)
   const inference = state.records.filter((r) => r.type === 'inference')
-  assert.equal(inference.length, 2)
-  assert.equal(inference[0].content, null)
-  assert.equal(inference[0].toolCalls, 0)
-  assert.equal(inference[1].content, null)
-  assert.equal(inference[1].toolCalls, 0)
+  assert.equal(inference.length, 0)
 })
 
-test('Given a provider whose responses carry content, When startRun runs, Then the diagnose content reaches messages and onMessage', async () => {
+test('Given a provider that inspects sources before concluding, When startRun runs, Then the diagnose content reaches messages and onMessage', async () => {
   const messages = []
   const controller = new Controller({
-    provider: makeProvider([textResponse('explored findings'), textResponse('Substantive diagnosis report')]),
+    // Explore must inspect workspace sources before a synthesis counts (issue #66).
+    provider: makeProvider([
+      toolResponse({ id: 't1', name: 'Read', arguments: JSON.stringify({ path: 'package.json' }) }),
+      textResponse('explored findings'),
+      textResponse('Substantive diagnosis report')
+    ]),
     onMessage: (content) => messages.push(content)
   })
   const response = await controller.startRun('analyze the repo')
   assert.equal(response.content, 'Substantive diagnosis report')
   const state = controller.getState()
+  assert.equal(state.phase, 'diagnose')
   assert.ok(state.messages.includes('Substantive diagnosis report'))
   assert.deepEqual(messages, ['Substantive diagnosis report'])
   const inference = state.records.filter((r) => r.type === 'inference')
   assert.equal(inference.length, 2)
   assert.equal(inference[1].content, 'Substantive diagnosis report')
+  const diagnosis = state.records.filter((r) => r.type === 'diagnosis')
+  assert.equal(diagnosis.length, 1)
+  assert.equal(diagnosis[0].content, 'Substantive diagnosis report')
 })
 
 test('Given a provider whose explore requests a Read tool, When startRun runs, Then tool executions are recorded and the diagnose request embeds evidence', async () => {

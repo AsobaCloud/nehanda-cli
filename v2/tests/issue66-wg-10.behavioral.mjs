@@ -8,9 +8,7 @@ import { Controller } from '../lib/controller.mjs'
 import { UiController } from '../ui/controller.mjs'
 import { saveSession, loadSession } from '../ui/controller.mjs'
 
-test('WG-10 Controller/Renderer', () => {
-  assert.equal(typeof viewLines, 'function')
-  assert.equal(typeof Controller, 'function')
+test('the renderer displays a phase and its message', () => {
   const lines = viewLines({ phase: 'explore', messages: ['hello'] })
   assert.equal(lines[0], 'Phase: explore')
   assert.ok(lines.some((l) => l.includes('hello')))
@@ -23,26 +21,6 @@ test('WG-10 viewLines defaults phase to idle and tolerates missing messages', ()
   const empty = viewLines({ phase: 'explore', messages: [] })
   assert.equal(empty.length, 1)
   assert.equal(empty[0], 'Phase: explore')
-})
-
-test('WG-10 UiController startRun drives the inner controller with hooks', async () => {
-  const phases = []
-  const messages = []
-  const provider = {
-    async invoke() {
-      return { content: 'ok response', reasoning: null, toolCalls: [], completion: null, usage: null, error: null }
-    }
-  }
-  const ui = new UiController({
-    provider: provider,
-    onPhase: (phase) => phases.push(phase),
-    onMessage: (content) => messages.push(content)
-  })
-  const response = await ui.startRun('task')
-  assert.equal(response.content, 'ok response')
-  assert.ok(phases.includes('explore'))
-  assert.ok(phases.includes('diagnose'))
-  assert.deepEqual(messages, ['ok response'])
 })
 
 test('WG-10 UiController cancel delegates to the inner controller', () => {

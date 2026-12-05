@@ -343,6 +343,14 @@ Behavioral proof: `tests/integration/acceptance-36-37-manifest.mjs`, `tests/acce
 
 ---
 
+## Nehanda v2 terminal lifecycle (#66)
+
+- **Entry and view:** `v2/bin/cli.mjs` selects v2 in the production Ink UI. `bin/nehanda-ui.mjs` uses the configured model, a separate v2 session database, canonical workspace paths, and the operator's actual input at approval prompts.
+- **Task and evidence:** `v2/lib/controller.mjs:beginTask`, `runDiagnosis` and `resumeRun` preserve the original task, observations and durable phase. `v2/lib/context.mjs:fitExploreMessages` retains the task, instructions and latest tool exchange when history exceeds the model budget. It labels excerpts and keeps complete observations available in Jev-Mem.
+- **Governed work:** `Controller.continueWorkflow` dispatches real issue lookup/publication, test creation, planning, implementation, verification, safety and confirmation. The executor owns workspace permission checks. Issue publication requires operator authorization and reconciliation before retry.
+- **Completion:** `Controller.confirmFix` displays the unchanged GREEN regression, checker outcomes and current coverage. Confirmation is bound to that evidence. `/commit` separately authorizes the verified path set and `/done` acknowledges reset while keeping durable observations.
+- **Verification:** The [v2 acceptance procedure](../v2/README.md#behavioral-acceptance) uses the production Ink entry and configured real model. The original workflow prerequisite regression remains a separate behavioral check.
+
 ## Jupyter Notebook MCP SDLC & Jev-Mem Integration (#57)
 
 Datalayer's Jupyter MCP server (`jupyter-mcp-server@latest`) integrates into Nehanda CLI's 11-step SDLC and Jev-Mem cognitive plane:

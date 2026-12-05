@@ -2,7 +2,9 @@ export function createOpenAICompatProvider(options) {
   const baseUrl = options.baseUrl
   const apiKey = options.apiKey
   const model = options.model
+  const observer = { onExchange: options.onExchange }
   return {
+    setObserver(callback) { observer.onExchange = callback },
     async invoke(args) {
       const messages = args.messages
       const tools = args.tools
@@ -12,22 +14,26 @@ export function createOpenAICompatProvider(options) {
           toolDefs.push({ type: 'function', function: { name: t.name, description: t.description, parameters: t.schema } })
         }
       }
+      const body = {
+        model,
+        messages,
+        max_tokens: options.maxTokens || 4096,
+        tools: toolDefs.length > 0 ? toolDefs : undefined
+      }
+      if (observer.onExchange) await observer.onExchange({ type: 'model_request', body })
       const res = await fetch(baseUrl + '/chat/completions', {
         method: 'POST',
         signal: options.signal,
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-        body: JSON.stringify({
-          model: model,
-          messages: messages,
-          max_tokens: options.maxTokens || 4096,
-          tools: toolDefs.length > 0 ? toolDefs : undefined
-        })
+        body: JSON.stringify(body)
       })
       if (!res.ok) {
         const detail = typeof res.text === 'function' ? await res.text() : ''
+        if (observer.onExchange) await observer.onExchange({ type: 'model_error', status: res.status, detail })
         throw new Error('HTTP ' + res.status + (detail ? ': ' + detail : ''))
       }
       const data = await res.json()
+      if (observer.onExchange) await observer.onExchange({ type: 'model_response', response: data })
       let msg = {}
       if (data.choices && data.choices.length > 0 && data.choices[0].message) {
         msg = data.choices[0].message
@@ -46,7 +52,7 @@ export function createOpenAICompatProvider(options) {
       })
       return {
         content: msg.content ? msg.content : null,
-        reasoning: null,
+        reasoning: msg.reasoning_content || msg.reasoning || null,
         toolCalls: toolCallList,
         completion: completion,
         usage: data.usage ? data.usage : null,

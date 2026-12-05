@@ -36,6 +36,7 @@
   "files": [
     "bin/",
     "lib/",
+    "v2/",
     "scripts/",
     "templates/",
     "schema.sql",

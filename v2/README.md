@@ -1,12 +1,12 @@
 # Nehanda v2
 
-Initial Ink CLI design for [issue #35](https://github.com/AsobaCloud/nehanda-cli/issues/35) and its Project #4 workflow. The [Diagnosis acceptance criteria](https://github.com/AsobaCloud/nehanda-cli/issues/63) define the evidence-to-answer handoff.
+The Ink workflow is tracked by [issue #66](https://github.com/AsobaCloud/nehanda-cli/issues/66) in Project #4. The [Diagnosis acceptance criteria](https://github.com/AsobaCloud/nehanda-cli/issues/63) define the evidence-to-answer handoff.
 
 ## Operator experience
 
-The terminal shows the current phase, completed messages, activity, and one input. A normal prompt starts a read-only turn. `/sdlc <task>` opens an explicit confirmation for a governed change. The terminal shows the original task and the evidence required at an approval prompt. Esc cancels the active operation and leaves the run at its last durable phase.
+Launch `node /path/to/nehanda-cli/v2/bin/cli.mjs` from the target workspace, or run `NEHANDA_V2=1 nehanda` when the checkout's Nehanda TUI is installed. The v2 entry uses the configured Nehanda agent. Submitting a task starts Explore with read-only tools. The terminal shows the current phase, completed messages, activity, and operator questions. Esc cancels the current operation and leaves the run recoverable.
 
-The v2 package owns its entry point, dependencies, runtime, and tests. It uses Ink, React, SQLite, and one OpenAI-compatible model endpoint. Runtime state lives in a separate v2 SQLite database. The project being worked on is selected at launch.
+The production Ink adapter is `bin/nehanda-ui.mjs`. V2 uses `~/.config/nehanda/ona-v2-session.db`. Run `/resume [session-id]` or `/retry` to continue from durable state. At Confirm Fix, review the original regression command, the three checker results, and branch coverage. After confirming, use `/commit` to review and separately authorize a scoped commit, or `/done` to acknowledge reset.
 
 ## Harness design decisions
 
@@ -17,22 +17,21 @@ The v2 package owns its entry point, dependencies, runtime, and tests. It uses I
 
 ## Ownership
 
-| Proposed file | Responsibility |
+| File | Responsibility |
 |---|---|
-| `package.json` and `cli.mjs` | Define the v2 package and entry point. Open the database, resolve project and model configuration, and mount Ink. |
-| `app.mjs` | Render the controller's phase, activity, transcript, and approval state. Forward input, approval, and cancellation to the controller. |
-| `controller.mjs` | Own one active operation per run. Pass each phase its inputs, persist results, and present completed messages in order. |
-| `workflow.mjs` | Define the canonical phase sequence, retry edges, transition prerequisites, and tool admission. Use the same admission policy for model tool definitions and execution. |
-| `jev.mjs` and `schema.sql` | Implement the Jev-Mem System-1 store. Save source observations with repository, task, path, range, and version. Maintain a full-text index and source-entity links for recall. Store the current task's evidence inventory and approved workflow records in SQLite. |
-| `model.mjs` | Send phase-specific messages and native tool definitions to the configured endpoint. Return answer content, tool calls, and the provider outcome separately. Preserve the received answer for inspection. |
-| `tools.mjs` | Run workspace reads, scoped writes, the selected test command, and the three safety checkers. Return actual command results and file identities to the controller. |
+| `v2/bin/cli.mjs` and `bin/nehanda-ui.mjs` | Select v2, mount the existing Ink interface, and forward input, approval, and cancellation. |
+| `v2/lib/controller.mjs` | Restore the task and phase, execute the phase handlers, and present completed results and decisions. |
+| `v2/lib/workflow/machine.mjs` and `v2/lib/execution/permissions.mjs` | Define phase and retry edges, tool admission, and authorized write paths. |
+| `v2/lib/memory/jev.mjs` and SQLite | Use the shared Jev-Mem/Laya store for durable source observations and recall. Execution, phase, and approval records are stored separately from retrieval. |
+| `v2/lib/providers/openai.mjs` | Send phase messages and native tools to the configured endpoint. Record request bodies without headers, provider responses, reasoning, and completion separately. |
+| `v2/lib/execution/verification.mjs`, `lib/safety-gate.mjs`, and `lib/branch-coverage-collector.mjs` | Execute the original regression and three checkers and associate real LCOV results with current qualifying executions. |
 
 ## Explore and Diagnose
 
 1. Explore receives the original task. The model directs Read, Glob, and Grep. The controller writes successful observations to Jev-Mem before requesting the next model action. A completed Read is identified by path, range, and file version.
 2. Diagnose gets a dedicated request containing the original task, the complete current-task evidence inventory with source attribution, and the applicable report instructions. Jev-Mem can supply prior context as labeled recall. Reserve room for the answer before adding optional recall. If the available context cannot hold the task and current evidence, pause with the evidence intact.
-3. The model returns either a synthesis or an explicit blocker. Prefer a native structured result on the chosen endpoint, containing a free-form report or the evidence needed to continue. The controller uses the result to route the workflow. The live acceptance check evaluates whether the report actually answers the task. Provider transport success alone satisfies neither condition. [vLLM, Structured Outputs](https://docs.vllm.ai/en/stable/features/structured_outputs/) · [Diagnosis acceptance criteria](https://github.com/AsobaCloud/nehanda-cli/issues/63)
-4. The controller records the full synthesis and places it in the terminal transcript. In SDLC, the same report becomes the input to Create Issue. In a read-only turn, the report ends the turn. An explicit blocker, a transport failure, or an incomplete response keeps the original task and evidence available for retry.
+3. The model writes the synthesis using attributable evidence. The provider returns the answer and completion outcome separately. The live acceptance check evaluates whether the answer substantively addresses the task. [Diagnosis acceptance criteria](https://github.com/AsobaCloud/nehanda-cli/issues/63)
+4. Ink displays the completed answer before Create Issue. The issue phase receives the original task and the same report. It can bind a verified issue or ask the operator to publish a substantiated draft. If the task supports no engineering change, it reports that blocker. A transport failure or incomplete response retains the original task and evidence for retry.
 
 Jev-Mem is responsible for remembering and retrieving evidence. The model is responsible for interpreting it and writing the diagnosis. The controller is responsible for advancing the workflow.
 
@@ -59,4 +58,4 @@ Jev-Mem is responsible for remembering and retrieving evidence. The model is res
 - Given missing RED evidence, unrelated test evidence, or a declined plan, when a production write is attempted, then the project remains unchanged and the terminal names the unmet prerequisite.
 - Given an approved implementation, when the original regression and safety checks complete, then the terminal presents their results and waits for final confirmation.
 
-The first deliverable is the real Ink path from Explore through a visible synthesis. Run it against a real model on several fresh trials and record the model, input, answer, terminal output, and result for each trial. Evaluate whether the answer combines facts from both sources and addresses the task. Check terminal ordering and persisted state independently. Natural source references are valid. Follow with the rest of the governed workflow one boundary at a time. Separate behavioral checks use an on-disk SQLite store and actual test subprocesses for phase and tool enforcement. [Anthropic, Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents) · [Anthropic, Effective harnesses for long-running agents](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents)
+Launch the production Ink UI with the configured Nehanda model for live acceptance. Record the actual request, source observations, model answer, terminal output, and phase outcome. Evaluate the substantive synthesis and its natural source references. Continue a supported engineering task through the original RED and GREEN, current safety and coverage, and actual operator approval. The unchanged workflow prerequisite regression is `v2/tests/issue66-workflow-prerequisites.behavioral.mjs`. SQLite, tool, renderer, and subprocess checks support debugging and regression control. Live acceptance is separate. [Anthropic, Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)

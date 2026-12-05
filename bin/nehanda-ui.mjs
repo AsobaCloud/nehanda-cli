@@ -10,7 +10,7 @@ if (process.stdout.isTTY) {
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
@@ -19,6 +19,7 @@ import { runUserTurn } from '../lib/orchestrate.mjs'
 import { anthropicToolDefinitions, executeBuiltinTool } from '../lib/tools.mjs'
 import { createController } from '../v2/lib/controller.mjs'
 import { createOpenAICompatProvider as createV2Provider } from '../v2/lib/providers/openai.mjs'
+import { resolveWithinWorkspace } from '../v2/lib/execution/sandbox.mjs'
 import { loadInstructions } from '../lib/instructions.mjs'
 import { modelConfigFromAgent } from '../lib/modelConfig.mjs'
 import { runConfigureWizard } from '../lib/configureProvider.mjs'
@@ -1042,13 +1043,16 @@ const runtimeSettings = {
 applyMcpConfig(runtimeSettings, process.cwd())
 
 bridge.onSubmit = async (text) => {
+  const v2Mode = process.env.NEHANDA_V2 === '1'
+  const command = text.trim().split(/\s+/)
+  const v2Command = v2Mode && ['/resume', '/retry', '/commit', '/done'].includes(command[0])
   bridge.updateSpinner('Analyzing')
   const shown = redactSensitiveCommand(text)
   if (shown === text && bridge.inputHistory.at(-1) !== text) {
     bridge.inputHistory = [...bridge.inputHistory.slice(-99), text]
   }
   bridge.addMessage({ role: 'user', text: shown })
-  if (text.startsWith('/')) { await handleCommand(text, bridge); return }
+  if (text.startsWith('/') && !v2Command) { await handleCommand(text, bridge); return }
 
   bridge.setLoading(true)
   if (inkAppInstance && typeof inkAppInstance.rerender === 'function') {
@@ -1072,11 +1076,23 @@ bridge.onSubmit = async (text) => {
     })
     runtimeSettings.model_config = modelConfig
 
+    const workspace = v2Mode
+      ? (spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: process.cwd(), encoding: 'utf8' }).stdout || '').trim() || process.cwd()
+      : process.cwd()
+    if (v2Command) {
+      const current = sessionDb.prepare('SELECT id FROM conversations WHERE id = ? AND phase != ?').get(bridge.convId, 'idle')
+      const active = command[1]
+        ? sessionDb.prepare('SELECT id FROM conversations WHERE id = ? AND project_dir IN (?, ?) AND phase != ?').get(command[1], workspace, process.cwd(), 'idle')
+        : current || sessionDb.prepare('SELECT id FROM conversations WHERE project_dir IN (?, ?) AND phase != ? ORDER BY last_active DESC LIMIT 1').get(workspace, process.cwd(), 'idle')
+      if (!active) throw new Error('No active v2 session in this workspace.')
+      bridge.convId = active.id
+    }
+
     // Register both records before transcript and memory writes (#25).
     withTransaction(sessionDb, () => {
       sessionDb.prepare(
         `INSERT OR IGNORE INTO conversations(id, project_dir, phase) VALUES (?, ?, 'idle')`
-      ).run(bridge.convId, process.cwd())
+      ).run(bridge.convId, workspace)
       sessionDb.prepare(
         `INSERT OR IGNORE INTO sessions(session_id, conversation_id) VALUES (?, ?)`
       ).run(bridge.convId, bridge.convId)
@@ -1138,13 +1154,21 @@ bridge.onSubmit = async (text) => {
       },
     }
 
-    if (process.env.NEHANDA_V2 === '1') {
+    if (v2Mode) {
       const v2 = createController({
         tools: anthropicToolDefinitions().filter(tool => ['Read', 'Glob', 'Grep'].includes(tool.name)).map(tool => ({
           name: tool.name, description: tool.description, schema: tool.input_schema,
           async execute(args) {
+            const inputPath = tool.name === 'Read' ? args.file_path : args.path
+            const resolved = resolveWithinWorkspace(path.resolve(rt.cwd, inputPath || '.'), workspace)
+            if (tool.name === 'Read') args.file_path = resolved
+            else args.path = resolved
+            if (tool.name === 'Read' && args.limit === undefined) args.limit = 200
             io.onToolStart(tool.name, args)
-            const result = await executeBuiltinTool(sessionDb, rt, tool.name, args, io)
+            const result = await executeBuiltinTool(sessionDb, { ...rt, v2ManagesMemory: true }, tool.name, args, io)
+            if (tool.name === 'Glob' && !result.is_error && result.content.split('\n').length >= 100) {
+              result.content += '\n[Results limited to 100. Narrow the search path or pattern to see more.]'
+            }
             io.onToolResult(tool.name, result.content, result.is_error)
             return result
           },
@@ -1155,8 +1179,14 @@ bridge.onSubmit = async (text) => {
           model: modelConfig.custom_model_name || agent?.model,
           signal: controller.signal,
         }),
+        instructions: onaInstructionsContent || '',
+        cwd: process.cwd(),
+        projectRoot: workspace,
+        ask: io.ask,
         onPhase: phase => io.println(`Entering ${phase} phase.`),
-        onMessage: message => io.write(message),
+        onMessage: message => {
+          if (!aborted) bridge.addMessage({ role: 'assistant', text: message })
+        },
         onToolStart: io.onToolStart,
         onToolResult: io.onToolResult,
         db: sessionDb,
@@ -1164,7 +1194,15 @@ bridge.onSubmit = async (text) => {
         conversationId: bridge.convId,
       })
       controller.signal.addEventListener('abort', () => v2.cancel(), { once: true })
-      await v2.startRun(text)
+      if (v2Command) {
+        io.println(`Session ${bridge.convId} at ${v2.phase}.`)
+        if (command[0] === '/commit') await v2.commitVerifiedChanges()
+        else if (command[0] === '/done') v2.acknowledgeReset()
+        else await v2.resumeRun()
+      } else {
+        await v2.startRun(text)
+        await v2.continueWorkflow(text)
+      }
     } else {
       await runUserTurn(sessionDb, rt, text, io)
     }
@@ -1173,7 +1211,7 @@ bridge.onSubmit = async (text) => {
 
     const reply = stripThink(fullText)
     bridge.endAssistant({ role: 'assistant', text: reply })
-    applyDiffBlocks(reply, bridge)
+    if (!v2Mode) applyDiffBlocks(reply, bridge)
     bridge.lastFailedText = null
 
   } catch (err) {

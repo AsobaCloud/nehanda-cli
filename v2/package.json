@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "bin": { "nehanda-v2": "./bin/cli.mjs" },
-  "scripts": { "test": "node --test tests/" },
+  "scripts": { "test": "cd .. && node --test v2/tests/*.mjs" },
   "dependencies": {
     "ink": "^19.2.4",
     "react": "^19.2.4",

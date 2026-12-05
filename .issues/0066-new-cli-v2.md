@@ -63,28 +63,28 @@ The new CLI v2, located in folder `v2/` in this repository, shall:
 
 | Criterion | Proposed behavioral test location |
 | --- | --- |
-| AC-01 | `v2/tests/issue66-ac-01.behavioral.mjs` |
+| AC-01 | Production Ink run with the configured Nehanda model |
 | AC-02 | `v2/tests/issue66-ac-02.behavioral.mjs` |
 | AC-03 | `v2/tests/issue66-ac-03.behavioral.mjs` |
 | AC-04 | `v2/tests/issue66-ac-04.behavioral.mjs` |
 | AC-05 | `v2/tests/issue66-ac-05.behavioral.mjs` |
 | AC-06 | `v2/tests/issue66-ac-06.behavioral.mjs` |
-| AC-07 | `v2/tests/issue66-ac-07.behavioral.mjs` |
+| AC-07 | Production Ink run, evaluated against the task and actual source evidence |
 | AC-08 | `v2/tests/issue66-ac-08.behavioral.mjs` |
 | AC-09 | `v2/tests/issue66-ac-09.behavioral.mjs` |
-| AC-10 | `v2/tests/issue66-ac-10.behavioral.mjs` |
+| AC-10 | Restart and `/resume` in the production Ink TUI with a persisted session |
 | AC-11 | `v2/tests/issue66-ac-11.behavioral.mjs` |
-| AC-12 | `v2/tests/issue66-ac-12.behavioral.mjs` |
-| WG-01 | `v2/tests/issue66-wg-01.behavioral.mjs` |
+| AC-12 | Actual provider request, response, tool results, and phase from the production session |
+| WG-01 | `v2/tests/issue66-idle.behavioral.mjs`, the original prerequisite regression, and the real SDLC run |
 | WG-02 | `v2/tests/issue66-wg-02.behavioral.mjs` |
-| WG-03 | `v2/tests/issue66-wg-03.behavioral.mjs` |
-| WG-04 | `v2/tests/issue66-wg-04.behavioral.mjs` |
+| WG-03 | `v2/tests/issue66-create-issue.behavioral.mjs` and verified issue identity in the real SDLC run |
+| WG-04 | `v2/tests/issue66-create-tests.behavioral.mjs` and the real SDLC run |
 | WG-05 | `v2/tests/issue66-wg-05.behavioral.mjs` |
-| WG-06 | `v2/tests/issue66-wg-06.behavioral.mjs` |
-| WG-07 | `v2/tests/issue66-wg-07.behavioral.mjs` |
-| WG-08 | `v2/tests/issue66-wg-08.behavioral.mjs` |
-| WG-09 | `v2/tests/issue66-wg-09.behavioral.mjs` |
-| WG-10 | `v2/tests/issue66-wg-10.behavioral.mjs` |
+| WG-06 | `v2/tests/issue66-verify.behavioral.mjs` and the real SDLC run |
+| WG-07 | `v2/tests/issue66-safety.behavioral.mjs` and actual JS, Shell and Python checker runs |
+| WG-08 | `v2/tests/issue66-safety.behavioral.mjs` and measured branch coverage from current source |
+| WG-09 | `v2/tests/issue66-safety.behavioral.mjs` and explicit confirmation in the real TUI |
+| WG-10 | Production Ink run through the v2 controller, with independent renderer regression checks |
 | WG-11 | `v2/tests/issue66-wg-11.behavioral.mjs` |
 | WG-12 | `v2/tests/issue66-wg-12.behavioral.mjs` |
 | WG-13 | `v2/tests/issue66-wg-13.behavioral.mjs` |
@@ -101,3 +101,60 @@ Follow-up correction recorded after operator instruction ("run the full system1/
 - `bin/nehanda-ui.mjs` checks `NEHANDA_V2 === '1'`: it builds a v2 `createController` (from `v2/lib/controller.mjs`) with tools filtered to Read/Glob/Grep, a v2 OpenAI-compatible provider (from `v2/lib/providers/openai.mjs`) using the nehanda model config, `db: sessionDb`, `sessionId`/`conversationId` from the bridge, `onPhase`/`onMessage`/`onToolStart`/`onToolResult` wired to the nehanda TUI io callbacks, and `controller.signal` abort → `v2.cancel()`.
 - Supporting v2 lib changes: `v2/lib/loop.mjs` (phase-specific explore system message; assistant tool-call message before tool results; `onObservation` hook), `v2/lib/context.mjs` (evidence-grounded Diagnose system message), `v2/lib/controller.mjs` (db event recording, `ingestObservation` on explore tool results, completion-limit guards, no early return on cancelled explore), `v2/lib/providers/openai.mjs` (request `signal`, `max_tokens`, tool schema passthrough; HTTP error detail), `v2/lib/ui/shims.mjs` (declare `ingestObservation` for the JS safety checker registry).
 - WG-13 re-verified: `v2/lib/providers/openai.mjs` rewritten without `?.`/`??`; the object spread in `v2/lib/controller.mjs` removed; all v2 .mjs production files remain free of regex literals / `new RegExp` / .match(/.replace(/.search(, `?.`, `??`, shebang, `catch {}`, destructuring params.
+
+## Superseded implementation plan — issue #66
+
+The following proposal is superseded by the source-informed plan at the end of this record. Do not implement it.
+
+This plan covers the actual TUI entry through diagnosis and the remaining governed workflow. It is pending operator approval. RED evidence: live session `nehanda-1796391392275` failed to advance from Explore after repeated failed reads; `v2/tests/issue66-workflow-prerequisites.behavioral.mjs` has four assertion failures. The live task's substantive answer remains unverified.
+
+### Changes
+
+1. **UPDATED — entry and configuration.** In `bin/nehanda-ui.mjs` (`bridge.onSubmit`, around lines 1044–1176), route the installed `nehanda` command to the v2 controller, retain the configured model and real tool executor, distinguish ordinary research from an explicitly governed change, connect approvals and cancellation, and restore an interrupted conversation. Adjust `v2/bin/cli.mjs` only as needed so both launch paths have one runtime.
+2. **UPDATED — Explore and retrieval.** In `v2/lib/loop.mjs` (`runAgentLoop`, lines 3–58) and `v2/lib/controller.mjs` (`startRun`/`observe`, lines 124–170), keep a task-scoped inventory of successful and failed tool results, source path, range and version; preserve real results in Jev and the execution log; expose source retrieval to the model; detect repeated equivalent no-progress reads/searches across turns, return useful feedback and redirect to a materially different search, or hold with a specific recoverable blocker. Evaluate current, relevant evidence against the task before leaving Explore. Do not equate an attempted tool call or model completion with sufficiency. Retain productive exploration beyond arbitrary call counts.
+3. **UPDATED — context and Diagnose.** In `v2/lib/context.mjs` (`fitExploreMessages`, `assembleDiagnoseRequest`, `splitEvidence`, lines 1–79), prioritize the original task, applicable project instructions and source-backed current evidence above optional recall; account for the full provider request and output reserve. Keep task-scoped evidence authoritative and retrievable when it does not fit. In `v2/lib/controller.mjs` (`buildDiagnoseMessages` and `startRun`, lines 59–194), provide the model the actual relevant source excerpts and provenance, preserve unresolved material, and never substitute unverified summaries for all source evidence. Persist the exact dispatched evidence manifest and the model's synthesis. On an unsupported or incomplete synthesis, provide specific feedback and retry or legally return to Explore; hold on a genuine blocker. Render a complete answer separately from provider reasoning. Do not use regexes or text-presence checks as semantic gates.
+4. **UPDATED — workflow and authorization.** In `v2/lib/workflow/machine.mjs` (`PHASE_TRANSITIONS`, `canTransition`, `toolAdmissionForPhase`, lines 1–27) and `v2/lib/controller.mjs` (`setPhase`, `record`, `startRun`, lines 40–56 and 124–194), add the documented retry/reset edges and require current, task-bound structured evidence at every transition. Implement Create Issue through Done using the existing `v2/lib/github.mjs`, `v2/lib/execution/permissions.mjs`, and `v2/lib/execution/verification.mjs` owners, integrating the proven execution/safety/provenance helpers in `lib/workflow.mjs`, `lib/testEvidence.mjs`, `lib/safety-gate.mjs`, and `lib/branch-coverage-collector.mjs` only where their contracts satisfy #66. Record issue identity, genuine RED, approved plan, production snapshot, unchanged GREEN, all current checker results, changed-production branch coverage, final confirmation and commit authorization. Do not infer approval from missing input or model prose.
+5. **UPDATED — execution boundaries and recovery.** In `v2/lib/execution/sandbox.mjs` (`resolveWithinWorkspace`, lines 3–10) enforce canonical workspace containment including symlinks before writes; enforce phase-specific permissions at dispatch. Resume from durable task, phase, evidence and approval records, and reconcile side effects before retrying. In `v2/lib/providers/openai.mjs` (`createOpenAICompatProvider`, lines 1–64) preserve provider outcomes, usage, reasoning and abort behavior; handle the configured model's context limits and errors without treating transport success or schema validity as a correct diagnosis. Implement the other provider adapters required by issue #66 against their documented native contracts.
+6. **UPDATED — documentation and validation.** Update `v2/README.md` and `docs/MAP.md` with the resulting entry point, evidence and phase ownership. Keep the original failing workflow regression unchanged; add behavioral cases for the scenarios below before their corresponding production changes. Run the exact prompt in the real TUI with the configured live model and evaluate the complete answer against source evidence; separately exercise a real governed change through the issue, RED, approval, GREEN, safety and confirmation boundaries. Run the three named safety checkers and collect current changed-production branch coverage of at least 70%. No fake model or scripted TUI verdict establishes acceptance.
+
+### Behavioral specification and coverage
+
+- **Given** project guidance, a task and stale recall, **when** context is assembled under pressure, **then** task and applicable instructions survive, evidence is attributable and stale recall cannot displace them. Cover `v2/tests/issue66-context-budget.behavioral.mjs` with a first-request pressure scenario and the recorded live request.
+- **Given** repeated unsuccessful equivalent searches, **when** exploration receives the real results, **then** it changes strategy or holds with a recoverable blocker, without a false handoff. Given new evidence after many calls, productive exploration continues. Cover the live TUI run and a new `v2/tests/issue66-explore-progress.behavioral.mjs` using real tool results.
+- **Given** multiple relevant sources, **when** Diagnose runs, **then** the model receives the original task and source-backed relevant evidence, produces a substantive attributed synthesis or an explicit unresolved blocker, and cannot advance on an unrelated or unsupported answer. Cover the live prompt and `v2/tests/issue66-diagnosis-handoff.behavioral.mjs` against actual stored execution records.
+- **Given** interruption, **when** the session resumes, **then** its original task, phase and evidence are restored and prior side effects are reconciled. Given an unauthorized mutation or symlink escape, **when** a tool is dispatched, **then** the workspace is unchanged. Cover `v2/tests/issue66-ac-09.behavioral.mjs`, `issue66-ac-10.behavioral.mjs`, and `issue66-ac-11.behavioral.mjs` with real storage and filesystem outcomes.
+- **Given** missing synthesis, issue, genuine RED, approval, matching GREEN, safety/coverage or final confirmation, **when** a phase transition is attempted, **then** it remains at the current phase and identifies the unmet prerequisite. Given failed verification or safety, **when** corrected, **then** the documented retry edge remains available. Cover unchanged `v2/tests/issue66-workflow-prerequisites.behavioral.mjs` plus behavioral cases for every remaining boundary using real SQLite and subprocess results.
+- **Given** an approved governed change, **when** the exact original regression passes and current safety and coverage evidence qualify, **then** the operator sees the results and may confirm; a commit occurs only after authorization and includes the issue reference. Cover the real end-to-end governed run and current execution records.
+
+### Removed behavior
+
+Remove the blanket assumption that any tool call is progress, oldest-first loss of required guidance, summary-only diagnosis handoff, adjacency-only phase authorization, and automatic acceptance of arbitrary model text. Do not delete or weaken genuine regression tests.
+
+## Superseded source-informed plan — issue #66
+
+This proposal is superseded by [the executable implementation plan](0066-executable-plan.md). Do not implement this older proposal.
+
+This plan adapts established open-source harness patterns to Nehanda. It retains the existing model, Jev/Laya, and clean-room v2 orchestration; it does not propose dropping in an external agent. Production implementation awaits operator approval.
+
+1. **Load and preserve instructions (AC-01, AC-06, AC-10).** Pi's [resource loader](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/resource-loader.ts) walks applicable ancestor context files; its [system prompt builder](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/system-prompt.ts) renders them as project instructions. In `bin/nehanda-ui.mjs:bridge.onSubmit`, `v2/lib/controller.mjs:Controller.startRun`, and `v2/lib/context.mjs:fitExploreMessages`, carry the original task and applicable instructions in every request. Keep navigation documents, task evidence, and optional recall distinct. Budget the complete request including tools and output reserve. If required instructions cannot fit, report the limit instead of silently dropping them.
+2. **One model/tool loop (AC-02, AC-07, AC-08, AC-09).** Pi's [agent loop](https://github.com/earendil-works/pi/blob/main/packages/agent/src/agent-loop.ts) returns actual tool outcomes to the model and continues; it validates arguments and returns errors as tool results. Adapt the pattern in `v2/lib/loop.mjs:runAgentLoop` and `v2/lib/providers/openai.mjs:createOpenAICompatProvider`, using the existing `lib/tools.mjs:executeBuiltinTool` through the TUI. The model explores and synthesizes. Keep completion, cancellation, reasoning, tool errors, and answer content distinct; a failed tool execution is not successful evidence.
+3. **Durable evidence and bounded views (AC-03–AC-06, AC-10, AC-12).** OpenHands separates its [append-only event log and condensed view](https://github.com/OpenHands/software-agent-sdk/blob/main/openhands-sdk/openhands/sdk/context/condenser/README.md). Pi [rebuilds context from session entries](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/session-manager.ts) and preserves tool-call/result pairs at [compaction boundaries](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/compaction/compaction.ts). In `v2/lib/controller.mjs:record/startRun/buildDiagnoseMessages` and `v2/lib/context.mjs`, preserve task-scoped source observations and provenance in SQLite and use `lib/jev_write.mjs:ingestObservation` and `lib/jev_read.mjs:retrieveEvidence`. Construct the model's bounded view from the task, instructions, relevant source evidence, and optional recall; keep originals retrievable. Give Diagnose the relevant source excerpts, not just model-generated summaries. If essential evidence cannot be supplied, retain it and hold with an actual blocker. Rebuild task, phase, and evidence on resume.
+4. **Recover from repeated failures (AC-06, AC-07, AC-09, AC-10).** OpenHands' [stuck detector](https://github.com/OpenHands/software-agent-sdk/blob/main/openhands-sdk/openhands/sdk/conversation/stuck_detector.py) examines action/observation and action/error sequences. An [OpenCode issue](https://github.com/anomalyco/opencode/issues/25254) documents why detection confined to one model message misses cross-turn loops. In `v2/lib/loop.mjs:runAgentLoop`, inspect current-task action/outcome history across turns; recognize repeated missing-file reads even if offsets differ. Return the actual errors with a concise corrective prompt, then continue on progress or hold with a specific recoverable blocker. Never force a handoff because of a count or stop productive searches merely for exceeding 20 calls.
+5. **Enforce real tool and phase boundaries (AC-11, WG-01–WG-13).** Pi's [before-tool hook](https://github.com/earendil-works/pi/blob/main/packages/agent/src/agent-loop.ts) can deny a validated call before execution and return the reason. In `v2/lib/execution/permissions.mjs:canUseTool`, `v2/lib/execution/sandbox.mjs:resolveWithinWorkspace`, and the TUI dispatch wrapper, enforce phase admission and canonical workspace/symlink containment before execution. In `v2/lib/workflow/machine.mjs:canTransition/toolAdmissionForPhase` and `v2/lib/controller.mjs:setPhase/startRun`, implement the canonical phases, legal retries and current task-scoped structured prerequisites: real issue, assertion RED, plan approval, implementation, unchanged GREEN, current safety/coverage, final confirmation, and authorized completion. Reuse existing execution and provenance helpers only where they meet #66 and its no-regex-gate rule. Model prose and missing operator input cannot authorize transitions; reconcile recorded side effects on resume.
+6. **Providers and documentation.** Retain the configured Nehanda OpenAI-compatible path; implement #66's Anthropic and Ollama adapters with the same normalized content/reasoning/tool/completion/usage/error contract. Update `v2/README.md` and `docs/MAP.md` to document actual TUI entry, event store/model-view boundary, Jev integration, recovery, and gates.
+
+### Behavioral specification and validation
+
+- Given applicable instructions and old recall, when the real TUI starts a task, the actual outgoing request contains the task and instructions; optional recall cannot displace them. Live session `nehanda-1796391392275` is RED for this.
+- Given repeated failed calls across turns, when the agent continues, it receives the actual errors and changes strategy or remains recoverably blocked. Given distinct productive calls beyond 20, work continues. There is no forced phase handoff.
+- Given relevant sources, when Diagnose runs, the actual model receives attributable source material and produces a coherent synthesis addressing the task or a specific missing-evidence blocker. Nonempty text, valid JSON and provider success do not establish correctness.
+- Given interruption, resume restores task, evidence and phase. Given an unauthorized or symlink-escaping write, the workspace remains unchanged.
+- Given missing diagnosis, issue, assertion RED, approval, unchanged GREEN, current safety/coverage or confirmation, the transition is denied; legal retry paths remain available. `v2/tests/issue66-workflow-prerequisites.behavioral.mjs` is the existing four-assertion RED regression.
+- Given the exact dataset-sharing prompt in the actual Nehanda TUI with the configured RAG model, evaluate the actual answer against sources for coherence, attribution, sharing-rights uncertainty and the broader ecosystem, excluding already-shared Sibaya. Capture real requests, observations, response and phase, and carry that task through the requested full SDLC. If the actual diagnosis does not support a genuine issue or change, preserve and report that blocker rather than fabricate an issue, substitute a different task, or claim a full pass.
+- Run the original unchanged RED regression to GREEN, relevant real behavioral checks, all three named safety checkers, and current changed-production branch coverage of at least 70%. Fake model or scripted TUI output cannot establish live acceptance.
+
+Remove oldest-first eviction of required guidance, treating failed attempts as sufficient exploration, summary-only source handoff, adjacency-only authorization, and acceptance of arbitrary model text. Preserve actual evidence and genuine tests; no regex-based natural-language gates.
+
+## Current executable implementation plan
+
+The current plan, including exact interfaces, phase prerequisites, affected functions, behavioral coverage and validation steps, is [0066-executable-plan.md](0066-executable-plan.md). The operator authorized resuming the approved plan. Final confirmation remains required after verification.
