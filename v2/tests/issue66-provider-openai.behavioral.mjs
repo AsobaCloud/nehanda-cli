@@ -75,3 +75,26 @@ test('createOpenAICompatProvider maps tools and bare tool call ids', async () =>
     restore()
   }
 })
+
+test('a Create Issue retry sends required as a string and preserves both issue tools (#66-B)', async () => {
+  const payload = {
+    choices: [{ message: { tool_calls: [{ id: 'issue-1', function: { name: 'UseIssue', arguments: '{}' } }] } }]
+  }
+  const { calls, restore } = stubFetch({ ok: true, status: 200, json: async () => payload })
+  try {
+    const provider = createOpenAICompatProvider({ baseUrl: 'http://localhost:11434', apiKey: 'k', model: 'm' })
+    const tools = ['UseIssue', 'DraftIssue'].map(name => ({ name, schema: { type: 'object' } }))
+    await provider.invoke({
+      messages: [{ role: 'user', content: 'Register the issue for this diagnosis.' }],
+      tools,
+      toolChoice: { type: 'required' }
+    })
+
+    assert.equal(calls.length, 1)
+    const body = JSON.parse(calls[0].init.body)
+    assert.deepEqual(body.tools.map(tool => tool.function.name), ['UseIssue', 'DraftIssue'])
+    assert.equal(body.tool_choice, 'required')
+  } finally {
+    restore()
+  }
+})

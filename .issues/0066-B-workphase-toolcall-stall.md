@@ -20,3 +20,10 @@
 ## Acceptance
 - Given a work phase and a model that first returns prose with no tool call, when the phase runs, then the harness re-prompts and the model's subsequent tool call advances the phase (no stall).
 - Original regression preserved; genuine assertion RED before the fix.
+
+## Live provider follow-up (2026-12-05)
+
+- A normal live run used `UseIssue` on its first reply and persisted `create_tests`.
+- With the initial prose reply injected locally, the live vLLM endpoint rejected the retry with HTTP 400. `runWorkPhase` in `v2/lib/controller.mjs` supplied `{ type: 'required' }`, which `createOpenAICompatProvider` in `v2/lib/providers/openai.mjs` sent unchanged.
+- A controlled probe sent the string `"required"` with the same tool choices. The provider returned `UseIssue`, the local GitHub fixture verified it, and the controller persisted `create_tests`.
+- Given the Create Issue retry directive and both issue tools, when the provider sends a request, then the HTTP body must contain `tool_choice: "required"` and preserve both tool definitions.
