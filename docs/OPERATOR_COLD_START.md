@@ -87,6 +87,21 @@ See [OLLAMA_WINDOWS_SERVER_SETUP.md](./OLLAMA_WINDOWS_SERVER_SETUP.md) for how t
   Then run `/models` in the REPL to list all models installed on the remote server.
 - The `base_url` is persisted in SQLite after first use — you can also change it at runtime with `/config` or by editing `.ona/settings.json` and restarting.
 
+## Persistent vLLM tunnel (remote GPU host)
+
+If your model runs on a remote GPU host reached via
+`ssh -L 127.0.0.1:8000:127.0.0.1:8000 nehanda-vllm`, make the tunnel
+persistent (survives reboot/terminal close; falls back to the next free
+local port `8000–8010` and republishes `agents.json`) with:
+
+```bash
+bash scripts/install-vllm-tunnel.sh          # Ubuntu (systemd --user)
+bash scripts/install-vllm-tunnel.sh --os macos   # macOS (launchd)
+```
+
+See [VLLM_TUNNEL.md](./VLLM_TUNNEL.md) for install steps, operations
+commands, and troubleshooting on both platforms.
+
 ## Verify
 
 ```bash

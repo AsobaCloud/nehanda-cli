@@ -373,3 +373,19 @@ Datalayer's Jupyter MCP server (`jupyter-mcp-server@latest`) integrates into Neh
 
 Behavioral proof: `tests/unit/issue57_jupyter_mcp_sdlc_behavioral.mjs` (AC-1 through AC-5).
 
+---
+
+## Persistent vLLM SSH tunnel (#70)
+
+Full operator documentation: [VLLM_TUNNEL.md](VLLM_TUNNEL.md).
+
+- **Wrapper owner:** `scripts/nehanda-vllm-tunnel.sh` (canonical copy; installed to `~/.local/bin/nehanda-vllm-tunnel`). Portable across macOS + Ubuntu/Linux. The remote port never changes (`127.0.0.1:8000` on the `nehanda-vllm` SSH host); only the local bind falls back.
+- **Port selection:** real `bind()` probe of `127.0.0.1:8000..8010` (`can_bind`), first free port `P` wins; exhaustion exits non-zero and publishes nothing (service manager retries after 10 s throttle).
+- **ssh invocation:** `ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -L 127.0.0.1:P:127.0.0.1:8000 nehanda-vllm`. The wrapper waits for a real listener on `P` (10 s deadline) and only then publishes; on exit it removes the state file and kills the ssh child (`EXIT`/`TERM`/`INT` traps).
+- **Publish contract:** after listen is confirmed, `P` is written atomically (temp file + rename) to `~/.config/nehanda/vllm-tunnel.port` and to every loopback (`http://127.0.0.1:<port>/v1` / `http://localhost:<port>/v1`) `endpoint` in `~/.config/nehanda/agents.json` → `http://127.0.0.1:P/v1`. Cloud endpoints are never rewritten; when no loopback entry matches, `agents.json` is left byte-identical; unrelated fields and file mode survive. Removing the state file on clean stop is part of the contract.
+- **Endpoint consumption:** no app-code dependency — `modelConfigFromAgent()` (`lib/modelConfig.mjs:119,133,149`) reads `agents.json` `endpoint` as `base_url` verbatim each turn, so a fallback port change is picked up on the next turn. Fallback is local-bind-only; a dead remote vLLM does not move the local port.
+- **Service units:** macOS `scripts/launchd/com.nehanda.vllm-tunnel.plist.template` (`__HOME__` rendered at install → `~/Library/LaunchAgents/com.nehanda.vllm-tunnel.plist`, `RunAtLoad`+`KeepAlive`, `ThrottleInterval 10`, logs under `~/Library/Logs/nehanda/`); Ubuntu `scripts/systemd/nehanda-vllm-tunnel.service.template` (`ExecStart=%h/.local/bin/nehanda-vllm-tunnel`, `Restart=on-failure`, `RestartSec=10`, `After/Wants=network-online.target`, `WantedBy=default.target`). Headless Ubuntu also needs `loginctl enable-linger`.
+- **Installer:** `scripts/install-vllm-tunnel.sh` (`--os linux|macos`, `--dry-run`, `--no-restart`, `--uninstall`; `TUNNEL_SYSTEMCTL_BIN`/`TUNNEL_LAUNCHCTL_BIN`/`TUNNEL_SKIP_PLUTIL`/`TEST_UID` overrides exist for tests).
+
+Behavioral proof: `tests/unit/vllm_tunnel_behavioral.mjs` (B1 happy path, B2/B3 fallback, B4 exhaustion, B6 cloud safety, B7 stale-port recovery, dry-run; stub ssh binds for real) and `tests/unit/vllm_tunnel_ubuntu_behavioral.mjs` (U1–U6 installer/templates side of both OSes, U8 canonical-wrapper smoke).
+
