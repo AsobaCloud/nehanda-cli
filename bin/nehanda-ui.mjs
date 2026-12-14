@@ -10,12 +10,16 @@ if (process.stdout.isTTY) {
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
 // ── In-process engine imports (direct, single-repo) ──────────
 import { runUserTurn } from '../lib/orchestrate.mjs'
+import { anthropicToolDefinitions, executeBuiltinTool } from '../lib/tools.mjs'
+import { createController } from '../v2/lib/controller.mjs'
+import { createOpenAICompatProvider as createV2Provider } from '../v2/lib/providers/openai.mjs'
+import { resolveWithinWorkspace } from '../v2/lib/execution/sandbox.mjs'
 import { loadInstructions } from '../lib/instructions.mjs'
 import { modelConfigFromAgent } from '../lib/modelConfig.mjs'
 import { runConfigureWizard } from '../lib/configureProvider.mjs'
@@ -38,6 +42,7 @@ import {
 } from '../lib/modelPicker.mjs'
 import { openStore, withTransaction } from '../lib/store.mjs'
 import { ensureLayaReady } from '../lib/laya_sidecar.mjs'
+import { createRepoMap } from '../lib/repoMap.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT  = path.resolve(__dirname, '..')
@@ -68,7 +73,7 @@ const BRAND = {
 
 // ── Config paths ─────────────────────────────────────────────
 const NEHANDA_DIR   = path.join(os.homedir(), '.config', 'nehanda')
-const NEHANDA_DB    = path.join(NEHANDA_DIR, 'ona-session.db')
+const NEHANDA_DB    = path.join(NEHANDA_DIR, process.env.NEHANDA_V2 === '1' ? 'ona-v2-session.db' : 'ona-session.db')
 const AGENTS_JSON   = path.join(NEHANDA_DIR, 'agents.json')
 const SPLASH_SEEN   = path.join(NEHANDA_DIR, '.splash-seen')
 const LAUNCH_CWD    = process.cwd()
@@ -774,6 +779,11 @@ async function handleCommand(cmd, bridge) {
     ].join('\n') })
     return
   }
+  if (name === '/map') {
+    const result = await createRepoMap(process.cwd())
+    bridge.addMessage({ role: result.ok ? 'system' : 'error', text: '  ' + result.message })
+    return
+  }
   if (name === '/clear') {
     bridge.clearMessages()
     bridge.addMessage({ role: 'system', text: '  Conversation cleared.' })
@@ -1039,13 +1049,16 @@ const runtimeSettings = {
 applyMcpConfig(runtimeSettings, process.cwd())
 
 bridge.onSubmit = async (text) => {
+  const v2Mode = process.env.NEHANDA_V2 === '1'
+  const command = text.trim().split(/\s+/)
+  const v2Command = v2Mode && ['/resume', '/retry', '/commit', '/done'].includes(command[0])
   bridge.updateSpinner('Analyzing')
   const shown = redactSensitiveCommand(text)
   if (shown === text && bridge.inputHistory.at(-1) !== text) {
     bridge.inputHistory = [...bridge.inputHistory.slice(-99), text]
   }
   bridge.addMessage({ role: 'user', text: shown })
-  if (text.startsWith('/')) { await handleCommand(text, bridge); return }
+  if (text.startsWith('/') && !v2Command) { await handleCommand(text, bridge); return }
 
   bridge.setLoading(true)
   if (inkAppInstance && typeof inkAppInstance.rerender === 'function') {
@@ -1069,11 +1082,23 @@ bridge.onSubmit = async (text) => {
     })
     runtimeSettings.model_config = modelConfig
 
+    const workspace = v2Mode
+      ? (spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: process.cwd(), encoding: 'utf8' }).stdout || '').trim() || process.cwd()
+      : process.cwd()
+    if (v2Command) {
+      const current = sessionDb.prepare('SELECT id FROM conversations WHERE id = ? AND phase != ?').get(bridge.convId, 'idle')
+      const active = command[1]
+        ? sessionDb.prepare('SELECT id FROM conversations WHERE id = ? AND project_dir IN (?, ?) AND phase != ?').get(command[1], workspace, process.cwd(), 'idle')
+        : current || sessionDb.prepare('SELECT id FROM conversations WHERE project_dir IN (?, ?) AND phase != ? ORDER BY last_active DESC LIMIT 1').get(workspace, process.cwd(), 'idle')
+      if (!active) throw new Error('No active v2 session in this workspace.')
+      bridge.convId = active.id
+    }
+
     // Register both records before transcript and memory writes (#25).
     withTransaction(sessionDb, () => {
       sessionDb.prepare(
         `INSERT OR IGNORE INTO conversations(id, project_dir, phase) VALUES (?, ?, 'idle')`
-      ).run(bridge.convId, process.cwd())
+      ).run(bridge.convId, workspace)
       sessionDb.prepare(
         `INSERT OR IGNORE INTO sessions(session_id, conversation_id) VALUES (?, ?)`
       ).run(bridge.convId, bridge.convId)
@@ -1103,6 +1128,8 @@ bridge.onSubmit = async (text) => {
 
     const toolStarts  = new Map()
     const lastToolArgs = new Map()
+    const toolInFlight = new Set()
+    const toolPainted = new Set()
     const io = {
       write(chunk) {
         if (aborted) return
@@ -1120,6 +1147,13 @@ bridge.onSubmit = async (text) => {
       confirmBlock:           payload => bridge.confirmBlock(payload),
       onToolStart(name, args) {
         if (aborted) return
+        // D3 (#66): explore tools fire callbacks twice (wrapped execute +
+        // runAgentLoop via controller forwarding). Key in-flight displays
+        // by tool name so exactly one spinner update shows per execution;
+        // work-phase tools fire only via the loop and are unaffected.
+        if (toolInFlight.has(name)) return
+        toolInFlight.add(name)
+        toolPainted.delete(name)
         lastToolArgs.set(name, args)
         toolStarts.set(name, Date.now())
         const summary = summarizeToolArgs(name, args)
@@ -1127,6 +1161,14 @@ bridge.onSubmit = async (text) => {
       },
       onToolResult(name, c, err) {
         if (aborted) return
+        // D3 (#66): paint exactly one card per execution. The first result
+        // clears the in-flight entry and paints; a duplicate result for an
+        // already-painted execution is ignored. A standalone result with
+        // no start at all (v1 orphan-result paths in orchestrate) still
+        // paints, preserving prior behaviour.
+        if (toolPainted.has(name)) return
+        toolInFlight.delete(name)
+        toolPainted.add(name)
         const start = toolStarts.get(name)
         const duration = start ? Date.now() - start : null
         const args = lastToolArgs.get(name) || {}
@@ -1135,13 +1177,87 @@ bridge.onSubmit = async (text) => {
       },
     }
 
-    await runUserTurn(sessionDb, rt, text, io)
+    if (v2Mode) {
+      const v2 = createController({
+        tools: anthropicToolDefinitions().filter(tool => ['Read', 'Glob', 'Grep'].includes(tool.name)).map(tool => ({
+          name: tool.name, description: tool.description, schema: tool.input_schema,
+          async execute(args) {
+            const inputPath = tool.name === 'Read' ? args.file_path : args.path
+            const resolved = resolveWithinWorkspace(path.resolve(rt.cwd, inputPath || '.'), workspace)
+            if (tool.name === 'Read') args.file_path = resolved
+            else args.path = resolved
+            if (tool.name === 'Read' && args.limit === undefined) args.limit = 200
+            io.onToolStart(tool.name, args)
+            const result = await executeBuiltinTool(sessionDb, { ...rt, v2ManagesMemory: true }, tool.name, args, io)
+            if (tool.name === 'Glob' && !result.is_error && result.content.split('\n').length >= 100) {
+              result.content += '\n[Results limited to 100. Narrow the search path or pattern to see more.]'
+            }
+            io.onToolResult(tool.name, result.content, result.is_error)
+            return result
+          },
+        })),
+        provider: createV2Provider({
+          baseUrl: modelConfig.base_url,
+          apiKey: modelConfig.api_key,
+          model: modelConfig.custom_model_name || agent?.model,
+          signal: controller.signal,
+        }),
+        instructions: onaInstructionsContent || '',
+        cwd: process.cwd(),
+        projectRoot: workspace,
+        ask: io.ask,
+        onPhase: phase => io.println(`Entering ${phase} phase.`),
+        onMessage: message => {
+          if (!aborted) bridge.addMessage({ role: 'assistant', text: message })
+        },
+        onToolStart: io.onToolStart,
+        onToolResult: io.onToolResult,
+        db: sessionDb,
+        sessionId: bridge.convId,
+        conversationId: bridge.convId,
+      })
+      controller.signal.addEventListener('abort', () => v2.cancel(), { once: true })
+      if (v2Command) {
+        io.println(`Session ${bridge.convId} at ${v2.phase}.`)
+        if (command[0] === '/commit') await v2.commitVerifiedChanges()
+        else if (command[0] === '/done') v2.acknowledgeReset()
+        else await v2.resumeRun()
+      } else {
+        // UX Step 2 (#66): the operator decides whether this turn runs the
+        // governed SDLC. Declining falls through to a plain model answer —
+        // no governed run is started, no phase flips.
+        const gateAnswer = await io.ask('Use SDLC workflow (explore \u2192 diagnose \u2192 issue \u2192 tests \u2192 plan \u2192 code \u2192 verify \u2192 safety)? [Y/n] ')
+        // D1 (#66): a null/undefined answer (missing capability / cancelled
+        // ask) never authorizes governed work; an explicit empty answer
+        // (Enter) keeps the default-Y semantics.
+        const gateText = gateAnswer == null ? null : String(gateAnswer).trim().toLowerCase()
+        const useSdlc = gateAnswer != null && (gateText === '' || gateText === 'y' || gateText === 'yes')
+        if (useSdlc) {
+          await v2.startRun(text)
+          await v2.continueWorkflow(text)
+        } else {
+          io.println('SDLC declined \u2014 answering without the governed workflow.')
+          // D2 (#66): decline/cancel yields a plain model answer through
+          // the non-governed owner, streaming into fullText via io.write;
+          // no governed phase records are created. skipSdlcPrompt: the
+          // operator already answered this exact gate above -- asking
+          // again inside runUserTurn (idle phase) was a double prompt.
+          await runUserTurn(sessionDb, rt, text, io, { skipSdlcPrompt: true })
+        }
+      }
+    } else {
+      await runUserTurn(sessionDb, rt, text, io)
+    }
 
     if (aborted) { const e = new Error('abort'); e.name = 'AbortError'; throw e }
 
     const reply = stripThink(fullText)
     bridge.endAssistant({ role: 'assistant', text: reply })
-    applyDiffBlocks(reply, bridge)
+    // P-16 (#66): declined (non-SDLC) turns run under v2Mode, so SEARCH/
+    // REPLACE diff blocks in the reply are intentionally NOT applied —
+    // the [SDLC DISABLED] prompt tells the model to use Write/Edit tools
+    // directly. Only the v1 (non-v2) path applies text diffs.
+    if (!v2Mode) applyDiffBlocks(reply, bridge)
     bridge.lastFailedText = null
 
   } catch (err) {

@@ -36,6 +36,7 @@
   "files": [
     "bin/",
     "lib/",
+    "v2/",
     "scripts/",
     "templates/",
     "schema.sql",
@@ -46,7 +47,7 @@
   "bin": {
     "ona": "./bin/agent.mjs",
     "ona-code": "./bin/agent.mjs",
-    "nehanda": "./bin/nehanda-ui.mjs"
+    "nehanda": "./v2/bin/cli.mjs"
   },
   "scripts": {
     "postinstall": "node scripts/postinstall.mjs",
@@ -54,9 +55,11 @@
     "repl": "node ./bin/agent.mjs",
     "verify": "node ./scripts/verify-sdlc-hook-order.mjs",
     "acceptance": "bash ./scripts/sdlc-acceptance.sh",
+    "test": "npm run test:unit:issue66",
     "test:bugs": "bash tests/bugs/run-all.sh",
     "test:property": "bash tests/property/run-settings-persistence-tests.sh",
     "test:unit": "bash tests/unit/run-all.sh",
+    "test:unit:issue66": "node --test --test-concurrency=1 tests/unit/issue66-harness_behavioral.mjs && node --test --test-concurrency=1 tests/unit/issue66-workflow-gates_behavioral.mjs && node --test --test-concurrency=1 tests/unit/issue66-worker-laya_behavioral.mjs && node --test --test-concurrency=1 tests/unit/issue66-explore-diagnose_behavioral.mjs && node --test --test-concurrency=1 tests/unit/issue66-ui_behavioral.mjs && node --test --test-concurrency=1 tests/unit/issue66-non-sdlc-loop_behavioral.mjs",
     "test:sandbox": "node tests/unit/sandbox_os_behavioral.mjs && node tests/unit/sandbox_execution_behavioral.mjs"
   },
   "dependencies": {

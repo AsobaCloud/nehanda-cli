@@ -1,0 +1,36 @@
+# nehanda-vllm persistent SSH tunnel — systemd USER unit (issue #70).
+#
+# Install: scripts/install-vllm-tunnel.sh --os linux
+#   copies the rendered unit to ~/.config/systemd/user/nehanda-vllm-tunnel.service
+#   (or install manually):
+#     systemctl --user daemon-reload
+#     systemctl --user enable --now nehanda-vllm-tunnel.service
+#
+# The wrapper probe-binds local ports 8000-8010, picks the first free
+# port, forwards it to 127.0.0.1:8000 on the `nehanda-vllm` SSH host, and
+# publishes the chosen port to ~/.config/nehanda/agents.json (loopback
+# endpoints only) + ~/.config/nehanda/vllm-tunnel.port.
+#
+# %h = invoking user's home directory (systemd specifier).
+
+[Unit]
+Description=Nehanda vLLM persistent SSH tunnel (next-free-port fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/nehanda-vllm-tunnel
+# __TUNNEL_PORT_START__
+# __TUNNEL_PORT_END__
+# __TUNNEL_SSH_CONFIG__
+Restart=on-failure
+RestartSec=10
+# Wrapper traps TERM/INT and kills its ssh child; give it time to clean up.
+TimeoutStopSec=15
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

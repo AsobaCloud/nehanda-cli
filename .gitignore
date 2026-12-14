@@ -8,3 +8,6 @@ test.txt
 release.sh
 .docs/
 .ruff_cache/
+
+# c8 / node --test coverage temp dumps (regenerable per-process V8 output)
+coverage/tmp/

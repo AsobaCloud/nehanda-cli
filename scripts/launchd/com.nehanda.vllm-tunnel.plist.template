@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  nehanda-vllm persistent SSH tunnel — macOS launchd LaunchAgent (issue #70).
+
+  Install: scripts/install-vllm-tunnel.sh --os macos
+    renders __HOME__ and copies to
+    ~/Library/LaunchAgents/com.nehanda.vllm-tunnel.plist, then bootstraps
+    it for the current GUI session.
+
+  The wrapper probe-binds local ports 8000-8010, picks the first free
+  port, forwards it to 127.0.0.1:8000 on the `nehanda-vllm` SSH host, and
+  publishes the chosen port to ~/.config/nehanda/agents.json (loopback
+  endpoints only) + ~/.config/nehanda/vllm-tunnel.port.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nehanda.vllm-tunnel</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/.local/bin/nehanda-vllm-tunnel</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/nehanda/vllm-tunnel.out</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/nehanda/vllm-tunnel.err</string>
+    <key>ProcessType</key>
+    <string>Standard</string>
+</dict>
+</plist>

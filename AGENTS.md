@@ -15,6 +15,7 @@ This document is the absolute authority on workflow and safety for AI agents. Vi
 6.  **VALIDATION IS BEHAVIOR-FIRST**: Verify at least 70% of plausible behavioral paths. Availability (ping) checks are NOT validation. Every plan MUST include a **Behavioral Specification** (Given-When-Then) for all functional changes.
 7.  **TDD IS THE STANDARD**: Follow the Red-Green-Refactor cycle. Create or update a behavioral test *before* implementing the logic fix or feature. Use the `_behavioral.py` or similar suffix for behavioral test files.
 8.  **ZERO ROOT CLUTTER**: The project root is a protected zone. Agents MUST NOT create scripts, JSON data, or CSV exports in the root. All diagnostic scripts, temporary analyses, and tool outputs MUST be stored in `/tmp/` and NEVER committed.
+9. **RTFM**: Consult official documentation for whatever libraries are being used as well as do web research to find empirical use cases and data.  Do not rely on model weight guesswork in any context.  ALL CODE SUGGESTIONS MUST BE GROUNDED IN EITHER DOCUMENTATION OR PRIOR ART.
 
 ## 2. THE MANDATORY WORKFLOW
 
