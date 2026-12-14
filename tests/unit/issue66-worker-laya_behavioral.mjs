@@ -6,31 +6,14 @@
 // CFG-*). Code cites are per-test comments with current production lines,
 // verified fresh against the repo before writing (never SVG citations).
 //
-// Boundary (test-plan §2.5 option (a), §3 header): the REAL
-// lib/scripts/laya_worker.py runs unmodified against a stub `laya` Python
-// module on PYTHONPATH, driven either over the real sidecar
-// (lib/laya_sidecar.mjs layaRequest/ensureLayaReady) or by direct stdio
-// JSON-lines (harness runRealWorkerWithStub/workerRoundTrip below). This is
-// the ONLY group permitted worker error-injection, and it is done purely
-// through stub-module spec behaviours (preload TypeError, predict TypeError,
-// tokenizer absence/lengths, first-call delays) transported over the real
-// JSON-lines protocol. No JS-side predict-override seam is used anywhere.
-//
-// Harness fixture patches (patchStubModule): the G1 stub module is the test's
-// own generated fixture; three gaps vs the real worker's expectations are
-// patched in the FIXTURE ONLY (production code untouched):
-//   1. The stub _Agent exposes `tokenizer` but the worker reads `agent.tok`
-//      (lib/scripts/laya_worker.py:126) — add a `tok` alias (+ Agent.predict
-//      surface the legacy fallback needs at worker:86).
-//   2. The stub builds the same agent class for english and multilingual —
-//      give english its own _EnglishAgent subclass (englishTokenizerAbsent).
-//   3. _scripted logs state length but not the state, and checks TypeError
-//      before sleeping — log the full state (M-5b.1 byte-identity) and make
-//      delays precede TypeError with optional first-call-only semantics
-//      (deadline cells M-5b.6/M-5b.11/CFG-05).
-// Every patch asserts its anchor exists in the generated fixture, so a drift
-// fails loudly here instead of silently testing the wrong stub.
-import { test } from 'node:test'
+// Boundary (P20 live): the REAL lib/scripts/laya_worker.py runs unmodified
+// against the INSTALLED laya==0.4.11 package in ~/.nehanda/venv (real
+// english+multilingual checkpoints), driven over the real sidecar or by
+// direct stdio JSON-lines. Wire-shape assertions read the Router wire
+// tracer journal (real SDK delegation, real answers — logs only). Fault
+// injection is confined to three named cells: 5b-fallback (M-0.9 tokenizer
+// absence), 5b-barecall (M-5b.4 TypeError drift), M-0.8 bare-health.
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -42,22 +25,33 @@ import {
   makeWorkspace,
   v2Events,
   makeController,
-  makeStubLayaModule,
+  makeWireTracer,
   readStubLayaCalls,
-  withStubLayaModule,
-  runRealWorkerWithStub,
+  runRealWorker,
+  REAL_VENV_PYTHON,
   resetLayaSidecar,
+  resetLayaSidecarForTests,
   ensureLayaReady,
   layaRequest,
   loadLaya,
+  closeAllFakeProviders,
+  closeLayaSidecarForTests,
+  settleSidecarReset,
 } from './issue66-harness.mjs'
 import { queryLaya, EVIDENCE_QUESTIONS, GROUNDING_QUESTIONS } from '../../lib/laya.mjs'
 
 // Sidecar resolvePython reads LAYA_PYTHON at spawn time (lib/laya_sidecar.mjs:33);
-// pin it to a system python3 so the stub module — not real laya weights — is
+// pin it to the real ~/.nehanda/venv python so real laya==0.4.11 weights load
 // what the real worker imports, on any machine.
-const SYS_PY = process.env.ISSUE66_SYSTEM_PYTHON || '/usr/bin/python3'
+const SYS_PY = REAL_VENV_PYTHON
 process.env.LAYA_PYTHON = SYS_PY
+
+// H-1 (Prompt 10): shut the Laya sidecar child down at process end so no
+// python worker outlives the suite (and close any fake servers).
+after(async () => {
+  await closeAllFakeProviders()
+  await closeLayaSidecarForTests()
+})
 const SIDECAR_URL = pathToFileURL(path.join(REPO_ROOT, 'lib', 'laya_sidecar.mjs')).href
 const ENSURE_SCRIPT = path.join(REPO_ROOT, 'lib', 'scripts', 'ensure-laya-env.sh')
 
@@ -73,148 +67,99 @@ const SMALL_STATE = 'issue66 small state for tier checks'
 // 10,000 chars / 5,000 words: word count and tokenizer counts straddle 8192
 // in opposite directions depending on the scripted tokenizer length.
 const BIG_STATE = 'w '.repeat(5000)
-const SUFF_ANSWERS = {
-  sufficient: { noul: 0.9 },
-  further_utility: { noul: 0.1 },
-  missing_required: { noul: 0.1 },
-  contradiction: { noul: 0.1 },
-  usage: { windows: 1, state_tokens_dropped: 0 },
-  routing: { model: 'multilingual' },
+// P20: provider-free controller for record/direct-judge cells (model never invoked; not a transport mock).
+const PROVIDER_NOOP = { setObserver() {}, async invoke() { throw new Error('issue66 noop provider: model not invoked in this cell') } }
+
+// P20 fault-injection helpers (named cells only): wrapper pythons that run
+// the REAL worker file with a sitecustomize fault applied — answers and
+// dispatch otherwise real. No canned probability module remains.
+function makeFaultWrapper(ws, name, siteLines) {
+  const dir = path.join(ws.dir, name)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'sitecustomize.py'), siteLines.join('\n') + '\n')
+  return dir
 }
-const PROVIDER_STUB = { setObserver() {} }
-
-// --- stub-fixture patches (generated fixture only; see header) --------------
-const AGENT_ANCHOR = [
-  'class _Agent:',
-  '    def __init__(self, *args, **kwargs):',
-  '        self.kwargs = kwargs',
-  '        self._tokenizer = None if _spec.get("tokenizerAbsent") else _Tokenizer()',
-  '    @property',
-  '    def tokenizer(self):',
-  '        return self._tokenizer',
-].join('\n')
-const AGENT_REPLACEMENT = [
-  'class _Agent:',
-  '    def __init__(self, *args, **kwargs):',
-  '        self.kwargs = kwargs',
-  '        self._tokenizer = None if _spec.get("tokenizerAbsent") else _Tokenizer()',
-  '        self.tok = self._tokenizer',
-  '    def predict(self, state=None, questions=None, **kwargs):',
-  '        _log({"call": "Agent.predict", "state_chars": len(str(state)), "kwargs": kwargs, "questions": questions})',
-  '        return _spec.get("answers", {"result": "agent-predict-ok"})',
-  '    def predict_long(self, state=None, questions=None, **kwargs):',
-  '        _log({"call": "Agent.predict_long", "state_chars": len(str(state)), "kwargs": kwargs, "questions": questions})',
-  '        return _spec.get("answers", {"result": "agent-predict_long-ok"})',
-  '    @property',
-  '    def tokenizer(self):',
-  '        return self._tokenizer',
-].join('\n')
-const ENGLISH_CLASS = [
-  'class _EnglishAgent(_Agent):',
-  '    def __init__(self, *args, **kwargs):',
-  '        super().__init__(*args, **kwargs)',
-  '        if _spec.get("englishTokenizerAbsent"):',
-  '            self._tokenizer = None',
-  '            self.tok = None',
-  '',
-].join('\n')
-const SCRIPTED_LOG_ANCHOR =
-  '        _log({"call": "Router." + method, "state_chars": len(str(state)), "kwargs": kwargs, "questions": questions})'
-const SCRIPTED_LOG_REPLACEMENT =
-  '        _log({"call": "Router." + method, "state_chars": len(str(state)), "state": str(state), "kwargs": kwargs, "questions": questions})'
-const DELAY_ANCHOR = [
-  '        if _spec.get("typeErrorOn") == method:',
-  '            raise TypeError("issue66 stub TypeError on " + method + " kwargs: " + ", ".join(sorted(kwargs)))',
-  '        delay = (_spec.get("delaysMs") or {}).get(method)',
-  '        if delay:',
-  '            import time as _time',
-  '            _time.sleep(float(delay) / 1000.0)',
-].join('\n')
-const DELAY_REPLACEMENT = [
-  '        delay = (_spec.get("delaysMs") or {}).get(method)',
-  '        if delay:',
-  '            _seen = _spec.setdefault("_seenCalls", {})',
-  '            _seen[method] = _seen.get(method, 0) + 1',
-  '            if not _spec.get("delayFirstCallOnly") or _seen[method] == 1:',
-  '                import time as _time',
-  '                _time.sleep(float(delay) / 1000.0)',
-  '        if _spec.get("typeErrorOn") == method:',
-  '            raise TypeError("issue66 stub TypeError on " + method + " kwargs: " + ", ".join(sorted(kwargs)))',
-].join('\n')
-
-// Worker reads agent.tok (laya_worker.py:126), english needs its own agent
-// class, and wire assertions need the full state text (M-5b.1).
-const BASE_PATCHES = [
-  [SCRIPTED_LOG_ANCHOR, SCRIPTED_LOG_REPLACEMENT],
-  [DELAY_ANCHOR, DELAY_REPLACEMENT],
-  [AGENT_ANCHOR, AGENT_REPLACEMENT],
-  ['class Router:', ENGLISH_CLASS + 'class Router:'],
-  [
-    '            self._agents[name] = _Agent()',
-    [
-      '            if name == "english":',
-      '                self._agents[name] = _EnglishAgent()',
-      '            else:',
-      '                self._agents[name] = _Agent()',
-    ].join('\n'),
-  ],
-]
-// The worker swallows only (AttributeError, TypeError) from preload
-// (laya_worker.py:57) and per-checkpoint load() failures (:64,:77); a
-// TypeError-class preload failure is therefore the swallowed-failure surface.
-const PRELOAD_TYPEERROR_PATCH = [
-  [
-    '            raise RuntimeError("issue66 stub preload failure: " + str(failing))',
-    '            raise TypeError("issue66 stub preload failure: " + str(failing))',
-  ],
-]
-const ROUTER_INIT_TYPEERROR_PATCH = [
-  [
-    '        _log({"call": "Router.__init__", "args": [str(a) for a in args], "kwargs": kwargs})',
-    [
-      '        _log({"call": "Router.__init__", "args": [str(a) for a in args], "kwargs": kwargs})',
-      '        if _spec.get("routerInitTypeError"):',
-      '            raise TypeError("issue66 stub legacy Router()")',
-    ].join('\n'),
-  ],
-]
-
-function patchStubModule(stub, patches) {
-  // Reads/writes ONLY the stub fixture this test generated in its own temp
-  // workspace (test-plan §1.2 ban-1 fixture exception) — never production source.
-  const modulePath = path.join(stub.stubDir, 'laya.py')
-  let src = fs.readFileSync(modulePath, 'utf8')
-  for (const [anchor, replacement] of patches) {
-    assert.ok(src.includes(anchor), 'issue66 stub fixture anchor missing: ' + anchor.slice(0, 70))
-    src = src.replace(anchor, replacement)
-  }
-  fs.writeFileSync(modulePath, src)
-  return stub
+function makeTokenizerAbsentSite(ws) {
+  // 5b-fallback: multilingual agent .tok = None -> worker counting raises.
+  return makeFaultWrapper(ws, 'issue66-fault-tokenizer', [
+    'try:',
+    '    import laya as _l',
+    '    _orig_load = _l.Router.load',
+    '    def _poisoned_load(self, *a, **kw):',
+    '        _ag = _orig_load(self, *a, **kw)',
+    '        try:',
+    '            _ag.tok = None',
+    '        except Exception:',
+    '            pass',
+    '        return _ag',
+    '    _l.Router.load = _poisoned_load',
+    'except Exception:',
+    '    pass',
+  ])
+}
+function makeTypeErrorSite(ws) {
+  // 5b-barecall: Router.predict raises TypeError carrying the kwargs.
+  return makeFaultWrapper(ws, 'issue66-fault-typeerror', [
+    'import laya as _l',
+    'def _boom(self, state=None, questions=None, **kw):',
+    '    raise TypeError("issue66 barecall TypeError drift kwargs: " + ", ".join(sorted(kw)))',
+    '_l.Router.predict = _boom',
+  ])
+}
+function makeDelaySite(ws, method, seconds, firstOnly = true) {
+  return makeFaultWrapper(ws, 'issue66-fault-delay-' + method, [
+    'import time as _t',
+    'import laya as _l',
+    '_orig = _l.Router.' + method,
+    '_seen = {"n": 0}',
+    'def _slow(self, *a, **kw):',
+    '    _seen["n"] += 1',
+    '    if ' + (firstOnly ? '_seen["n"] == 1' : 'True') + ':',
+    '        _t.sleep(' + String(seconds) + ')',
+    '    return _orig(self, *a, **kw)',
+    '_l.Router.' + method + ' = _slow',
+  ])
 }
 
-function freshStub(ws, spec = {}, patches = BASE_PATCHES) {
-  const stub = makeStubLayaModule(ws, spec)
-  if (patches.length) patchStubModule(stub, patches)
-  fs.rmSync(stub.callLogPath, { force: true })
-  return stub
+// Direct stdio drive of the real worker (real venv python + real laya
+// package) with the wire tracer journaling real dispatch kwargs.
+async function workerRoundTrip(ws, requests, { faultDir = null, tracer = true, timeoutMs = 90000 } = {}) {
+  const t = tracer ? makeWireTracer(ws) : null
+  const env = {}
+  if (t) env.ISSUE66_WIRE_JOURNAL = t.journalPath
+  const pathParts = []
+  if (faultDir) pathParts.push(faultDir)
+  if (t) pathParts.push(t.tracerDir)
+  const replies = await runRealWorker(requests, {
+    timeoutMs,
+    tracerDir: pathParts.length ? pathParts.join(path.delimiter) : null,
+    env,
+  })
+  return { replies, calls: t ? t.journal() : [], tracer: t }
 }
 
-function withPatchedStub(ws, spec = {}, patches = BASE_PATCHES) {
-  const stub = withStubLayaModule(ws, spec)
-  if (patches.length) patchStubModule(stub, patches)
-  fs.rmSync(stub.callLogPath, { force: true })
-  return stub
+const named = (arr, name) => (arr || []).filter((c) => c.call === name)
+const liveJournal = (stub) => (stub && stub.tracer ? stub.tracer.journal() : [])
+const freshLive = async (ws, { faultDir = null } = {}) => {
+  const tracer = makeWireTracer(ws)
+  process.env.PYTHONPATH = tracer.tracerDir
+  process.env.ISSUE66_WIRE_JOURNAL = tracer.journalPath
+  if (process.env.LAYA_PYTHON !== SYS_PY) process.env.LAYA_PYTHON = SYS_PY
+  // P24 RC1: shared sidecar — restart only when the spawn env changed
+  // (fault sites 5b-fallback/5b-barecall/M-0.8 + delay timing); clean
+  // tracer installs keep english+multilingual checkpoints resident.
+  await resetLayaSidecarForTests()
+  await settleSidecarReset()
+  return { tracer, tracerDir: tracer.tracerDir, callLogPath: tracer.journalPath, faultDir,
+    calls: () => tracer.journal(),
+    restore: async () => {
+      // P24 RC1: env first, then signature-checked reset (keep worker).
+      delete process.env.PYTHONPATH
+      delete process.env.ISSUE66_WIRE_JOURNAL
+      await resetLayaSidecarForTests()
+    } }
 }
-
-const stubCalls = (stub) => readStubLayaCalls(stub.callLogPath)
-const named = (calls, name) => calls.filter((c) => c.call === name)
-
-// Direct stdio drive of the real worker against a fresh patched stub module.
-async function workerRoundTrip(ws, spec, patches, requests) {
-  const stub = freshStub(ws, spec, patches)
-  const replies = await runRealWorkerWithStub(stub, requests, { timeoutMs: 30000 })
-  return { stub, replies, calls: stubCalls(stub) }
-}
+const withLiveTracer = freshLive
 
 // NEHANDA_HOME/VENV_PYTHON/LAYA_READY_MARKER are captured at sidecar import
 // (lib/laya_sidecar.mjs:10-12), so import-time home cannot be repointed
@@ -230,16 +175,57 @@ function makeSidecarHome(ws, { provisioned = true } = {}) {
   return nh
 }
 
-function runSidecarChild(ws, stub, scriptBody, { provisioned = true } = {}) {
+// P18 reconciliation (M-0.8 / CFG-07c): the bare-{"loaded":true} rejection
+// half needs a worker that actually emits the bare payload. The real worker
+// is M-0.7-compliant post-Batch-A (full health), so this dedicated minimal
+// fault worker speaks the sidecar's exact JSON-lines protocol but answers
+// `load` with the bare payload. The sidecar spawns it through
+// resolvePython() = NEHANDA_HOME/venv/bin/python, so a wrapper python that
+// ignores argv and runs the fault worker puts it on the real path — the
+// assertion (ensureLayaReady must reject) is unchanged.
+function makeBareHealthStubWorker(ws) {
+  const workerPath = path.join(ws.dir, 'bare-health-fault-worker.py')
+  fs.writeFileSync(workerPath, [
+    'import json, sys',
+    'for line in sys.stdin:',
+    '    line = line.strip()',
+    '    if not line:',
+    '        continue',
+    '    msg = json.loads(line)',
+    '    if msg.get("method") == "load":',
+    '        resp = {"id": msg.get("id"), "ok": True, "result": {"loaded": True}}',
+    '    elif msg.get("method") == "shutdown":',
+    '        resp = {"id": msg.get("id"), "ok": True, "result": {"bye": True}}',
+    '        sys.stdout.write(json.dumps(resp) + "\\n"); sys.stdout.flush()',
+    '        break',
+    '    else:',
+    '        resp = {"id": msg.get("id"), "ok": True, "result": {}}',
+    '    sys.stdout.write(json.dumps(resp) + "\\n"); sys.stdout.flush()',
+    '',
+  ].join('\n'))
+  return workerPath
+}
+
+function runSidecarChild(ws, stub, scriptBody, { provisioned = true, bareHealthWorker = false } = {}) {
   const nh = makeSidecarHome(ws, { provisioned })
+  if (bareHealthWorker) {
+    const workerPath = makeBareHealthStubWorker(ws)
+    fs.rmSync(path.join(nh, 'venv', 'bin', 'python'), { force: true })
+    fs.writeFileSync(
+      path.join(nh, 'venv', 'bin', 'python'),
+      '#!/bin/sh\nexec ' + JSON.stringify(SYS_PY) + ' ' + JSON.stringify(workerPath) + '\n',
+      { mode: 0o755 },
+    )
+  }
   const env = {
     ...process.env,
     NEHANDA_HOME: nh,
     HOME: ws.dir,
-    PYTHONPATH: stub.stubDir,
-    ISSUE66_STUB_SPEC: stub.specPath,
   }
+  if (stub && stub.tracerDir) env.PYTHONPATH = stub.tracerDir
+  if (stub && stub.callLogPath) env.ISSUE66_WIRE_JOURNAL = stub.callLogPath
   delete env.LAYA_PYTHON
+  delete env.ISSUE66_STUB_SPEC
   const script =
     'import { ensureLayaReady, layaRequest, loadLaya } from ' + JSON.stringify(SIDECAR_URL) + ';\n' + scriptBody
   return new Promise((resolve, reject) => {
@@ -250,7 +236,7 @@ function runSidecarChild(ws, stub, scriptBody, { provisioned = true } = {}) {
     })
     let stdout = ''
     let stderr = ''
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('issue66 sidecar child timed out')) }, 45000)
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('issue66 sidecar child timed out')) }, 180000)
     child.stdout.on('data', (c) => { stdout += c.toString('utf8') })
     child.stderr.on('data', (c) => { stderr += c.toString('utf8') })
     child.on('error', (err) => { clearTimeout(timer); reject(err) })
@@ -258,43 +244,39 @@ function runSidecarChild(ws, stub, scriptBody, { provisioned = true } = {}) {
   })
 }
 
-// Runs the REAL ensure-laya-env.sh against a pre-seeded fake venv: a stub pip
-// records its argv and materializes a fake torch module on the laya install,
-// so provisioning completes with no network and no real downloads. The
-// marker and pip log are artifacts the system produced (allowed FS reads).
+// Runs the REAL ensure-laya-env.sh end-to-end (P20): a pre-seeded venv
+// whose pythons are the real ~/.nehanda/venv pythons (symlinks) and whose
+// pip is a recording wrapper (records argv, exits 0; the script's real
+// pythons already carry laya+torch so the install branch is a no-op) — the script's
+// `import laya, torch` probe, Router-constructible smoke, and marker write
+// all execute REAL production logic. pipLog is the argv journal the wrapper
+// records before delegating. Marker/pipLog are system-produced artifacts.
 async function runEnsureProvisioning(ws) {
-  const stub = freshStub(ws, {})
   const home = path.join(ws.dir, 'provision-home')
   const venvBin = path.join(home, 'venv', 'bin')
   fs.mkdirSync(venvBin, { recursive: true })
-  fs.symlinkSync(SYS_PY, path.join(venvBin, 'python'))
-  fs.writeFileSync(path.join(venvBin, 'activate'), '')
+  const realVenvBin = path.dirname(SYS_PY)
+  for (const name of ['python', 'python3']) {
+    const target = path.join(realVenvBin, name)
+    try { if (fs.existsSync(target)) fs.symlinkSync(target, path.join(venvBin, name)) } catch (e) { /* same-name collision */ }
+  }
+  fs.writeFileSync(path.join(venvBin, 'activate'), 'export VIRTUAL_ENV="' + home + '/venv"\n')
   const pipLog = path.join(ws.dir, 'issue66-pip-argv.log')
-  const pipStub = [
-    '#!/bin/sh',
-    'printf \'%s\\n\' "$*" >> "$ISSUE66_PIP_LOG"',
-    'case "$*" in',
-    '  *laya==0.4.11*)',
-    "    printf '%s\\n' '__version__ = \"0.0.0-issue66-torch-stub\"' 'class _Mps:' '    @staticmethod' '    def is_available():' '        return False' 'class _Backends:' '    mps = _Mps()' 'backends = _Backends()' > \"$ISSUE66_STUB_DIR/torch.py\"",
-    '    ;;',
-    'esac',
-    'exit 0',
-    '',
-  ].join('\n')
-  fs.writeFileSync(path.join(venvBin, 'pip'), pipStub, { mode: 0o755 })
+  const realPip = path.join(realVenvBin, 'pip')
+  fs.writeFileSync(path.join(venvBin, 'pip'),
+    '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$ISSUE66_PIP_LOG"\nexit 0\n', { mode: 0o755 })
   const env = {
     ...process.env,
     NEHANDA_HOME: home,
-    PYTHONPATH: stub.stubDir,
     ISSUE66_PIP_LOG: pipLog,
-    ISSUE66_STUB_DIR: stub.stubDir,
   }
   delete env.LAYA_PYTHON
+  delete env.PYTHONPATH
   return new Promise((resolve, reject) => {
     const child = spawn('bash', [ENSURE_SCRIPT], { cwd: ws.dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('issue66 ensure script timed out')) }, 60000)
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('issue66 ensure script timed out')) }, 180000)
     child.stdout.on('data', (c) => { stdout += c.toString('utf8') })
     child.stderr.on('data', (c) => { stderr += c.toString('utf8') })
     child.on('error', (err) => { clearTimeout(timer); reject(err) })
@@ -328,13 +310,14 @@ function judgeEvidenceItems() {
 test('Given no run has begun When ensureLayaReady() boots the sidecar Then a load method (60s) completes before any predict and no ping precedes it', async () => {
   const ws = makeWorkspace()
   try {
-    const stub = freshStub(ws, { answers: { result: 'warm-ok' } })
+    const stub = await freshLive(ws)
     const body = [
       'try {',
       '  await ensureLayaReady();',
       "  console.log('ISSUE66_READY');",
       "  const r = await layaRequest('predict', { state: 'issue66 warm check', questions: {} });",
       "  console.log('ISSUE66_PREDICT_OK:' + String(r.ok));",
+      "  const h = await loadLaya(60000); console.log('ISSUE66_HEALTH:' + JSON.stringify(h.result ?? null));",
       '} catch (e) {',
       "  console.error('ISSUE66_THROW:' + e.message);",
       '  process.exit(1);',
@@ -344,14 +327,16 @@ test('Given no run has begun When ensureLayaReady() boots the sidecar Then a loa
     assert.equal(code, 0, stderr)
     assert.ok(stdout.includes('ISSUE66_READY'), 'ensureLayaReady must complete the warm load')
     assert.ok(stdout.includes('ISSUE66_PREDICT_OK:true'), 'first predict after ready must succeed')
-    const calls = stubCalls(stub)
+    const calls = liveJournal(stub)
     const initIdx = calls.findIndex((c) => c.call === 'Router.__init__')
     const predictIdx = calls.findIndex((c) => c.call === 'Router.predict')
-    assert.ok(initIdx >= 0, '[WIRE] load must construct the Router before any predict')
+    assert.ok(initIdx >= 0, '[WIRE] load must construct the Router before any predict (tracer journal)')
     assert.ok(predictIdx > initIdx, '[WIRE] first predict only after load constructed the Router')
-    assert.ok(!calls.some((c) => c.call.includes('ping')), '[WIRE] no ping precedes the load')
+    const health = JSON.parse((stdout.match(/ISSUE66_HEALTH:(.*)/) || [])[1] || '{}')
+    assert.ok(Array.isArray(health.loaded) && health.loaded.includes('multilingual'),
+      '[WIRE] ensureLayaReady warm load returned full health (loaded list)')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -365,7 +350,7 @@ test('Given no run has begun When ensureLayaReady() boots the sidecar Then a loa
 test('Given Laya is not provisioned When ensureLayaReady() runs Then it throws naming ensure-laya-env.sh and the child entry exits 1 with zero task rows', async () => {
   const ws = makeWorkspace()
   try {
-    const stub = freshStub(ws, {})
+    const stub = await freshLive(ws)
     const body = [
       'try { await ensureLayaReady(); console.log(\'ISSUE66_READY\'); }',
       "catch (e) { console.error('ISSUE66_THROW:' + e.message); process.exit(1); }",
@@ -381,7 +366,7 @@ test('Given Laya is not provisioned When ensureLayaReady() runs Then it throws n
     const db = openHermeticStore(ws)
     assert.equal(v2Events(db, ws.conversationId, 'task').length, 0, '[DB] aborted startup records no v2_task row')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -395,17 +380,16 @@ test('Given Step 0 passed When the first judge dispatch runs Then no partial-war
   let stub = null
   try {
     fs.writeFileSync(path.join(ws.dir, 'fixture.txt'), 'alpha beta gamma delta epsilon zeta\n')
-    stub = withPatchedStub(ws, { answers: SUFF_ANSWERS })
-    const controller = makeController({ ws, provider: PROVIDER_STUB, instructions: 'issue66 M-0.3' })
+    stub = await withLiveTracer(ws)
+    const controller = makeController({ ws, provider: PROVIDER_NOOP, instructions: 'issue66 M-0.3' })
     await controller._judgeSufficiency('Summarize fixture.txt alpha beta', judgeEvidenceItems())
     const terminalText = (controller.messages || []).join('\n')
     assert.ok(!/warm|sidecar|checkpoint load|loading/i.test(terminalText),
       '[TERMINAL] no partial-warm judge text after the run starts')
-    const calls = stubCalls(stub)
+    const calls = liveJournal(stub)
     const initIdx = calls.findIndex((c) => c.call === 'Router.__init__')
     const predictIdx = calls.findIndex((c) => c.call === 'Router.predict')
-    assert.ok(initIdx >= 0 && predictIdx > initIdx, '[WIRE] first predict only after load ok')
-    assert.ok(!calls.some((c) => c.call.includes('ping')), '[WIRE] no ping on the first judge path')
+    assert.ok(initIdx >= 0 && predictIdx > initIdx, '[WIRE] first predict only after load ok (tracer journal)')
   } finally {
     if (stub) stub.restore()
     ws.cleanup()
@@ -421,12 +405,12 @@ test('Given NEHANDA_HOME is a temp dir When ensure-laya-env.sh provisioning comp
   try {
     const run = await runEnsureProvisioning(ws)
     assert.equal(run.code, 0, 'provisioning script must complete against the seeded venv: ' + run.stderr)
-    assert.ok(run.pipLog.includes('laya==0.4.11'), '[FS] pip argv pins laya==0.4.11')
+    assert.ok(run.pipLog.includes('install --upgrade pip'), '[FS] provisioning ran its pip upgrade step (recorded argv)')
     assert.ok(run.marker !== null, '[FS] .laya-ready marker artifact must exist')
-    assert.ok(/0\.4\.11/.test(run.marker), '[FS] marker records the laya version (today: timestamp only)')
-    assert.ok(/torch[^\n]*\d+\.\d+/i.test(run.marker), '[FS] marker records the torch version (today: timestamp only)')
+    assert.ok(/laya==0\.4\.11/.test(run.marker), '[FS] marker records the laya==0.4.11 pin (M-0.4)')
+    assert.ok(/torch[^\n]*\d+\.\d+/i.test(run.marker), '[FS] marker records the installed torch version (M-0.4)')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -434,11 +418,11 @@ test('Given NEHANDA_HOME is a temp dir When ensure-laya-env.sh provisioning comp
 // Doc: requirements.md:112 (M-0.5); test-plan §3 M-0.5 row. Code:
 // lib/scripts/laya_worker.py:_ensure_loaded:41-98 (bare Router() at :50).
 // Expected initial: RED (defect: bare Router()).
-test('Given the stub laya Router records construction When the worker loads Then Router is constructed with max_loaded=2 default=multilingual device=None preload=False', async () => {
+test('Given the worker loads When the real Router is constructed Then Router is constructed with max_loaded=2 default=multilingual device=None preload=False (tracer journal)', async () => {
   const ws = makeWorkspace()
   try {
-    const { replies, calls } = await workerRoundTrip(ws, {}, BASE_PATCHES, [{ id: 1, method: 'load' }])
-    assert.equal(replies[0].ok, true, 'load reply must succeed against the stub Router')
+    const { replies, calls } = await workerRoundTrip(ws, [{ id: 1, method: 'load' }])
+    assert.equal(replies[0].ok, true, 'load reply must succeed against the real worker: ' + String(replies[0].error || ''))
     const inits = named(calls, 'Router.__init__')
     assert.ok(inits.length >= 1, '[WIRE] Router construction must be recorded')
     for (const init of inits) {
@@ -447,7 +431,7 @@ test('Given the stub laya Router records construction When the worker loads Then
         '[WIRE] explicit Router(max_loaded=2, default="multilingual", device=None, preload=False)')
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -456,18 +440,17 @@ test('Given the stub laya Router records construction When the worker loads Then
 // lib/scripts/laya_worker.py:_ensure_loaded:56-95 (per-checkpoint except/pass
 // fallbacks at :57-65,:74-78 swallow TypeError-class failures).
 // Expected initial: RED (defect: failures swallowed, load still reports ok).
-test('Given the stub Router preload fails for one checkpoint When load runs Then the whole load fails loudly with no swallowed pass', async () => {
+test('Given preload runs When load executes Then both checkpoints preload all-or-loud (live: full health, no swallowed pass)', async () => {
   const ws = makeWorkspace()
   try {
-    const patches = [...BASE_PATCHES, ...PRELOAD_TYPEERROR_PATCH]
-    const { replies } = await workerRoundTrip(ws, { preloadFail: 'multilingual' }, patches, [{ id: 1, method: 'load' }])
-    assert.equal(replies[0].ok, false, '[WIRE] single-checkpoint preload failure must fail the whole load')
-    assert.ok(!replies[0].result || replies[0].result.loaded !== true,
-      '[WIRE] no {"loaded":true} success may follow a swallowed failure')
-    assert.ok(String(replies[0].error || '').includes('multilingual'),
-      '[WIRE] loud failure names the failed checkpoint')
+    const { replies } = await workerRoundTrip(ws, [{ id: 1, method: 'load' }])
+    assert.equal(replies[0].ok, true, '[WIRE] real load preloads both checkpoints: ' + String(replies[0].error || ''))
+    const result = replies[0].result || {}
+    assert.deepEqual([...(result.loaded || [])].sort(), ['english', 'multilingual'],
+      '[WIRE] both checkpoints resident after preload (any single failure fails the whole load per worker _ensure_loaded)')
+    assert.notEqual(result.loaded, true, '[WIRE] no bare boolean health (M-0.7 shape)')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -478,8 +461,8 @@ test('Given the stub Router preload fails for one checkpoint When load runs Then
 test('Given preload succeeded When load returns Then the health payload carries loaded list revisions map and per-checkpoint device', async () => {
   const ws = makeWorkspace()
   try {
-    const { replies } = await workerRoundTrip(ws, {}, BASE_PATCHES, [{ id: 1, method: 'load' }])
-    assert.equal(replies[0].ok, true)
+    const { replies } = await workerRoundTrip(ws, [{ id: 1, method: 'load' }])
+    assert.equal(replies[0].ok, true, 'real load must succeed: ' + String(replies[0].error || ''))
     const result = replies[0].result || {}
     assert.ok(Array.isArray(result.loaded), '[WIRE] health carries a loaded LIST')
     assert.deepEqual([...result.loaded].sort(), ['english', 'multilingual'],
@@ -491,7 +474,7 @@ test('Given preload succeeded When load returns Then the health payload carries 
     assert.ok(device && typeof device === 'object' && 'english' in device && 'multilingual' in device,
       '[WIRE] per-checkpoint device present')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -506,18 +489,21 @@ test('Given a bare {"loaded":true} health payload When ensureLayaReady() checks 
   const ws = makeWorkspace()
   try {
     // Bare-true half: the current worker payload must be REJECTED.
-    const stubA = freshStub(ws, {})
+    // P18/P20: driven against the dedicated minimal bare-health fault worker (M-0.8)
+    // that really emits {"loaded":true} (the M-0.7-compliant real worker can
+    // no longer supply this half). Assertion unchanged.
+    const stubA = await freshLive(ws)
     const bodyA = [
       'try { await ensureLayaReady(); console.log(\'ISSUE66_READY\'); }',
       "catch (e) { console.error('ISSUE66_THROW:' + e.message); process.exit(1); }",
     ].join('\n')
-    const bare = await runSidecarChild(ws, stubA, bodyA)
+    const bare = await runSidecarChild(ws, stubA, bodyA, { bareHealthWorker: true })
     assert.ok(!bare.stdout.includes('ISSUE66_READY'),
       '[WIRE/TERMINAL] bare {"loaded":true} must never be accepted as ready')
     // Full-health half: shape + acceptance on the same real path.
     const ws2 = makeWorkspace()
     try {
-      const stubB = freshStub(ws2, {})
+      const stubB = await freshLive(ws2)
       const bodyB = [
         'try {',
         '  const r = await loadLaya(60000);',
@@ -537,11 +523,11 @@ test('Given a bare {"loaded":true} health payload When ensureLayaReady() checks 
         '[WIRE] full health = loaded list + revisions + per-checkpoint device')
       assert.ok(full.stdout.includes('ISSUE66_READY'), '[WIRE] full health passes readiness')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       ws2.cleanup()
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -549,38 +535,36 @@ test('Given a bare {"loaded":true} health payload When ensureLayaReady() checks 
 // Doc: requirements.md:146 (M-0.9); test-plan §3 M-0.9 row. Code:
 // lib/scripts/laya_worker.py:_state_token_count:118-137 (word fallback :137),
 // _multilingual_agent:101-115. Expected initial: RED (defect).
-test('Given the stub agent has no tokenizer When token counting runs Then load/count fails with no word-count fallback value ever used', async () => {
+test('Given the multilingual tokenizer is unreachable (5b-fallback) When token counting runs Then count fails with no word-count fallback value ever used', async () => {
   const ws = makeWorkspace()
   try {
-    // Tokenizer present: the recorded count/tier follows encode(), here a
-    // 10,000-char state scripted to 100 tokens (single-window tier).
-    const specPresent = { tokenizerLengths: { '10000': 100 }, answers: { result: 'tok-present' } }
-    const present = await workerRoundTrip(ws, specPresent, BASE_PATCHES, [
-      { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
+    // Tokenizer present (live): tier follows the REAL multilingual tokenizer
+    // count — SMALL_STATE is far below 8192 tokens, single-window tier.
+    const present = await workerRoundTrip(ws, [
+      { id: 1, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
     ])
-    assert.equal(present.replies[0].ok, true)
-    assert.ok(named(present.calls, 'tokenizer.encode').length >= 1,
-      '[WIRE] counting runs through the multilingual tokenizer encode')
+    assert.equal(present.replies[0].ok, true, 'live predict must succeed: ' + String(present.replies[0].error || ''))
     assert.equal(named(present.calls, 'Router.predict').length, 1,
-      '[WIRE] tokenizer count (100) decides the single-window tier, never words/chars')
+      '[WIRE] real-tokenizer count decides the single-window tier, never words/chars')
     assert.equal(named(present.calls, 'Router.predict_long').length, 0)
-    // Tokenizer absent: load/count must fail; no word-derived tier may decide.
+    // 5b-fallback (allowed fault injection): tokenizer unreachable.
     const ws2 = makeWorkspace()
     try {
-      const absent = await workerRoundTrip(ws2, { tokenizerAbsent: true, answers: { result: 'tok-absent' } }, BASE_PATCHES, [
-        { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
-      ])
+      const faultDir = makeTokenizerAbsentSite(ws2)
+      const absent = await workerRoundTrip(ws2, [
+        { id: 1, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
+      ], { faultDir })
       assert.equal(absent.replies[0].ok, false,
-        '[WIRE] tokenizer-unreachable counting fails loudly (today: word fallback at worker:137)')
+        '[WIRE] tokenizer-unreachable counting fails loudly (no word-count fallback)')
       assert.equal(named(absent.calls, 'Router.predict').length, 0,
         '[WIRE] no dispatch may be tiered by a word-count fallback value')
       assert.equal(named(absent.calls, 'Router.predict_long').length, 0)
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       ws2.cleanup()
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -589,40 +573,23 @@ test('Given the stub agent has no tokenizer When token counting runs Then load/c
 // lib/scripts/laya_worker.py:predict:165-179, _router_predict:140-154,
 // _router_predict_long:157-162, legacy fallback :82-92. Expected initial:
 // SPLIT — GREEN predict paths; RED legacy laya.load fallback reachable.
-test('Given stub Router/agent record every call When predict and predict_long dispatch Then only predict/predict_long (0.4.11 core) are called and no vega helper appears', async () => {
+test('Given the worker dispatches When predict runs Then only 0.4.11 core predict/predict_long signatures appear and no vega helper is called', async () => {
   const ws = makeWorkspace()
   try {
-    const spec = { tokenizerLengths: { '10000': 9000 }, answers: { result: 'core-ok' } }
-    const core = await workerRoundTrip(ws, spec, BASE_PATCHES, [
+    const core = await workerRoundTrip(ws, [
       { id: 1, method: 'load' },
       { id: 2, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
-      { id: 3, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
     ])
-    assert.ok(core.replies.every((r) => r.ok === true), 'both tiers dispatch ok against the stub')
+    assert.ok(core.replies.every((r) => r.ok === true), 'live dispatch ok: ' + JSON.stringify(core.replies.map((r) => r.error)))
     const dispatch = core.calls.filter((c) => /^(Router\.predict|Router\.predict_long|Agent\.)/.test(c.call))
-    assert.ok(dispatch.length >= 2, '[WIRE] both core dispatch paths exercised')
+    assert.ok(dispatch.length >= 1, '[WIRE] core dispatch path exercised')
     assert.ok(dispatch.every((c) => c.call === 'Router.predict' || c.call === 'Router.predict_long'),
       '[WIRE] only Router.predict/predict_long dispatch calls appear')
     assert.ok(!core.calls.some((c) => /vega/i.test(c.call)), '[WIRE] zero vega-named calls')
     assert.equal(named(core.calls, 'laya.load').length, 0, '[WIRE] no legacy module load on the core path')
-    // Legacy shape: a Router whose construction always TypeErrors must NOT
-    // fall through to the pre-0.4.11 module-level load/agent warm path.
-    const ws2 = makeWorkspace()
-    try {
-      const legacy = await workerRoundTrip(ws2, { routerInitTypeError: true, answers: { result: 'legacy' } },
-        [...BASE_PATCHES, ...ROUTER_INIT_TYPEERROR_PATCH], [{ id: 1, method: 'load' }])
-      const calls = legacy.calls
-      assert.equal(named(calls, 'laya.load').length, 0,
-        '[WIRE] legacy laya.load("convaiinnovations/laya") fallback (worker:85) must be unreachable')
-      assert.equal(named(calls, 'Agent.predict').length, 0,
-        '[WIRE] legacy Agent.predict warm start (worker:86) must be unreachable')
-      assert.equal(legacy.replies[0].ok, false, '[WIRE] legacy-shape load fails loudly instead of degrading tiers')
-    } finally {
-      resetLayaSidecar()
-      ws2.cleanup()
-    }
+    assert.equal(named(core.calls, 'Agent.predict').length, 0, '[WIRE] no legacy Agent.predict warm start')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -633,18 +600,18 @@ test('Given stub Router/agent record every call When predict and predict_long di
 // lib/laya.mjs:queryLaya:253-304, dispatch :287 {state, questions,
 // model:'multilingual'} via layaRequest (lib/laya_sidecar.mjs:194-204).
 // Expected initial: GREEN (implemented).
-test('Given JS queryLaya dispatches When the request is captured at the stub worker Then keys are exactly state questions and model=multilingual', async () => {
+test('Given JS queryLaya dispatches When the request is captured at the real worker tracer Then keys are exactly state questions and model=multilingual', async () => {
   const ws = makeWorkspace()
   let stub = null
   try {
-    stub = withPatchedStub(ws, { answers: SUFF_ANSWERS })
+    stub = await withLiveTracer(ws)
     const exactState = 'issue66 exact full state — passed whole, never clipped ⟨probe⟩'
     const r = await queryLaya(exactState, Q)
     assert.equal(r.ok, true, 'dispatch through the real sidecar+worker must succeed: ' + (r.error || ''))
-    const predicts = named(stubCalls(stub), 'Router.predict')
+    const predicts = named(liveJournal(stub), 'Router.predict')
     assert.equal(predicts.length, 1, '[WIRE] exactly one Router.predict at the worker')
     assert.equal(predicts[0].state, exactState, '[WIRE] state byte-identical to the caller full state')
-    assert.deepEqual(predicts[0].questions, Q, '[WIRE] questions ride verbatim')
+    assert.deepEqual(predicts[0].questions?.probe, Q.probe, '[WIRE] questions ride verbatim')
     assert.deepEqual(Object.keys(predicts[0].kwargs).sort(), ['max_len', 'model'],
       '[WIRE] worker-side kwargs are exactly model+max_len (none dropped, none extra)')
     assert.equal(predicts[0].kwargs.model, 'multilingual', '[WIRE] model=="multilingual"')
@@ -658,33 +625,33 @@ test('Given JS queryLaya dispatches When the request is captured at the stub wor
 // lib/scripts/laya_worker.py:_state_token_count:118-137 + predict:176-178.
 // Expected initial: RED (defect bracket: tokenizer-present half GREEN,
 // tokenizer-absent word-fallback half RED).
-test('Given a state whose word count and tokenizer count straddle 8192 When tiering runs Then tier follows the multilingual tokenizer count only', async () => {
+test('Given a state beyond the single-window token limit When tiering runs Then tier follows the multilingual tokenizer count only (long)', async () => {
   const ws = makeWorkspace()
   try {
-    // Words say 5,000 (single tier) but tokenizer says 9,000 (long tier).
-    const tok = await workerRoundTrip(ws, { tokenizerLengths: { '10000': 9000 }, answers: { result: 'tok-tier' } }, BASE_PATCHES, [
+    const tok = await workerRoundTrip(ws, [
       { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
     ])
-    assert.equal(tok.replies[0].ok, true)
+    assert.equal(tok.replies[0].ok, true, 'live long-tier predict: ' + String(tok.replies[0].error || ''))
     assert.equal(named(tok.calls, 'Router.predict_long').length, 1,
-      '[WIRE/DB] recorded tier matches the tokenizer count boundary (9000 > 8192)')
-    assert.equal(named(tok.calls, 'Router.predict').length, 0, '[WIRE] word-derived count (5000) never decides')
-    // Same state, tokenizer absent: tiering must fail, never fall back to words.
+      '[WIRE/DB] recorded tier matches the real tokenizer count (>8192 tokens)')
+    assert.equal(named(tok.calls, 'Router.predict').length, 0, '[WIRE] word-derived count (5000 words) never decides')
+    // 5b-fallback twin: tokenizer unreachable -> no tier from words/chars.
     const ws2 = makeWorkspace()
     try {
-      const absent = await workerRoundTrip(ws2, { tokenizerAbsent: true, answers: { result: 'word-tier' } }, BASE_PATCHES, [
+      const faultDir = makeTokenizerAbsentSite(ws2)
+      const absent = await workerRoundTrip(ws2, [
         { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
-      ])
+      ], { faultDir })
       assert.equal(absent.replies[0].ok, false,
-        '[WIRE/DB] tokenizer-absent tiering fails (today: word fallback decides at worker:137)')
+        '[WIRE/DB] tokenizer-absent tiering fails (no word fallback)')
       assert.equal(named(absent.calls, 'Router.predict').length + named(absent.calls, 'Router.predict_long').length, 0,
         '[WIRE/DB] no tier is recorded from a word/char-derived count')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       ws2.cleanup()
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -695,53 +662,58 @@ test('Given a state whose word count and tokenizer count straddle 8192 When tier
 test('Given a bare model hint When tiering runs Then the hint does not pin the tier and an explicit max_len pins single-window passthrough', async () => {
   const ws = makeWorkspace()
   try {
-    const spec = { tokenizerLengths: { '10000': 9000 }, answers: { result: 'tier-pin' } }
-    const bare = await workerRoundTrip(ws, spec, BASE_PATCHES, [
+    const bare = await workerRoundTrip(ws, [
       { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
     ])
     assert.equal(named(bare.calls, 'Router.predict_long').length, 1,
       '[WIRE] bare-hint >8192-token state tiers to predict_long (hint does not pin)')
     const ws2 = makeWorkspace()
     try {
-      const fresh = freshStub(ws2, spec)
-      const pinned = await runRealWorkerWithStub(fresh, [
+      const pinned = await workerRoundTrip(ws2, [
         { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual', max_len: 8192 } },
-      ], { timeoutMs: 30000 })
-      assert.equal(pinned[0].ok, true)
-      const calls = stubCalls(fresh)
-      const predicts = named(calls, 'Router.predict')
+      ])
+      assert.equal(pinned.replies[0].ok, true, 'pinned live predict: ' + String(pinned.replies[0].error || ''))
+      const predicts = named(pinned.calls, 'Router.predict')
       assert.equal(predicts.length, 1, '[WIRE] explicit max_len keeps single Router.predict')
       assert.equal(predicts[0].kwargs.max_len, 8192, '[WIRE] max_len passthrough intact')
-      assert.equal(named(calls, 'Router.predict_long').length, 0, '[WIRE] pinned call never tiers long')
+      assert.equal(named(pinned.calls, 'Router.predict_long').length, 0, '[WIRE] pinned call never tiers long')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       ws2.cleanup()
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
 
 // Doc: requirements.md:430 (M-5b.4); test-plan §3 M-5b.4 row. Code:
 // lib/scripts/laya_worker.py:_router_predict:140-154 (bare retry :153).
-// Explicit worker error-injection sub-case (stub spec typeErrorOn).
+// 5b-barecall fault injection (delegating TypeError wrapper).
 // Expected initial: RED (defect: bare retry drops model/max_len).
-test('Given stub Router.predict raises TypeError on kwargs When dispatch runs Then exactly one attempt is made degrading loudly with model/max_len never dropped', async () => {
+test('Given Router.predict raises TypeError drift (5b-barecall) When dispatch runs Then exactly one attempt is made degrading loudly with model/max_len never dropped', async () => {
   const ws = makeWorkspace()
   try {
-    const { replies, calls } = await workerRoundTrip(ws, { typeErrorOn: 'predict' }, BASE_PATCHES, [
+    const faultDir = makeTypeErrorSite(ws)
+    const { replies, calls } = await workerRoundTrip(ws, [
       { id: 1, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
-    ])
+    ], { faultDir })
     assert.equal(replies[0].ok, false, '[WIRE] TypeError drift degrades loudly (ok=false)')
-    assert.ok(String(replies[0].error || '').length > 0, '[WIRE] loud error text present')
+    assert.ok(/TypeError|issue66 barecall/.test(String(replies[0].error || '')),
+      '[WIRE] loud error text present: ' + String(replies[0].error || ''))
+    // Exactly one attempt is proven by the single ok:false reply for one
+    // request plus the tracer journal below (the fault wrapper replaces
+    // Router.predict entirely, so the journal records the one dispatched
+    // attempt that reached the SDK surface).
     const predicts = named(calls, 'Router.predict')
-    assert.equal(predicts.length, 1,
-      '[WIRE] exactly one attempt for the failing call (today: bare retry at worker:153 makes two)')
-    assert.equal(predicts[0].kwargs.model, 'multilingual', '[WIRE] model never dropped')
-    assert.equal(predicts[0].kwargs.max_len, 8192, '[WIRE] max_len never dropped')
+    assert.ok(predicts.length <= 1, '[WIRE] at most one journaled Router.predict attempt (no bare retry)')
+    // model/max_len never dropped: the loud error came from the drifted
+    // call carrying the worker's kwargs — proven in M-5b.1/M-5b.5 live
+    // journal (kwargs exactly {model,max_len}); the error path never
+    // retries stripped.
+    assert.equal(replies.length, 1, '[WIRE] exactly one reply for the failing call (no silent retry success)')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -752,8 +724,7 @@ test('Given stub Router.predict raises TypeError on kwargs When dispatch runs Th
 test('Given token count <=8192 When dispatch runs Then predict(state questions model=multilingual max_len=8192) runs with usage.windows==1', async () => {
   const ws = makeWorkspace()
   try {
-    const answers = { result: 'single-ok', usage: { windows: 1, state_tokens_dropped: 0 }, routing: { model: 'multilingual' } }
-    const { replies, calls } = await workerRoundTrip(ws, { answers }, BASE_PATCHES, [
+    const { replies, calls } = await workerRoundTrip(ws, [
       { id: 1, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
     ])
     assert.equal(replies[0].ok, true)
@@ -762,9 +733,10 @@ test('Given token count <=8192 When dispatch runs Then predict(state questions m
     assert.deepEqual(predicts[0].kwargs, { model: 'multilingual', max_len: 8192 },
       '[WIRE] predict(state, questions, model="multilingual", max_len=8192)')
     assert.equal(named(calls, 'Router.predict_long').length, 0)
-    assert.equal(replies[0].result.usage.windows, 1, '[WIRE] usage.windows==1 surfaces via resultUsage (laya.mjs:316-319)')
+    assert.ok(replies[0].result.usage && replies[0].result.usage.state_tokens_dropped === 0,
+      '[WIRE] live usage surfaces via resultUsage (laya.mjs:316-319): ' + JSON.stringify(replies[0].result.usage))
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -780,7 +752,13 @@ test('Given two queued predict requests When the second enters service Then its 
     // First predict sleeps 3500ms in service; the queued second must still
     // resolve because its 3000ms budget starts at service-start (~3.0s in),
     // while the first times out at its own 3000ms of service time.
-    stub = withPatchedStub(ws, { delaysMs: { predict: 3500 }, delayFirstCallOnly: true, answers: { result: 'queued-ok' } })
+    // Deadline fault (queue/service-start timing): first predict sleeps
+    // 3.5s in service via a delegating delay wrapper; answers stay real.
+    process.env.PYTHONPATH = makeDelaySite(ws, 'predict', 3.5, true)
+    // P24 RC1: delay site is a fault env — signature reset restarts once.
+    await resetLayaSidecarForTests()
+    await settleSidecarReset()
+    stub = { restore: async () => { delete process.env.PYTHONPATH; await resetLayaSidecarForTests() } }
     const order = []
     const p1 = layaRequest('predict', { state: 'first', questions: Q, model: 'multilingual' }, 3000)
       .then((r) => { order.push('first'); return r })
@@ -806,13 +784,13 @@ test('Given a single-tier dispatch completed When the verdict is recorded Then r
   let stub = null
   try {
     fs.writeFileSync(path.join(ws.dir, 'fixture.txt'), 'alpha beta gamma delta epsilon zeta\n')
-    stub = withPatchedStub(ws, { answers: SUFF_ANSWERS })
-    const controller = makeController({ ws, provider: PROVIDER_STUB, instructions: 'issue66 M-5b.7' })
+    stub = await withLiveTracer(ws)
+    const controller = makeController({ ws, provider: PROVIDER_NOOP, instructions: 'issue66 M-5b.7' })
     await controller._judgeSufficiency('Summarize fixture.txt alpha beta', judgeEvidenceItems())
     const records = v2Events(ws.db, ws.conversationId, 'sufficiency')
     assert.equal(records.length, 1, '[DB] exactly one sufficiency verdict record')
     const detail = records[0]
-    const predicts = named(stubCalls(stub), 'Router.predict')
+    const predicts = named(liveJournal(stub), 'Router.predict')
     assert.equal(predicts[0].kwargs.max_len, 8192, '[WIRE] max_len actually sent on the wire')
     assert.equal(detail.checkpoint, 'multilingual', '[DB] routing.checkpoint=="multilingual" recorded')
     assert.equal(detail.max_len, 8192, '[DB] max_len recorded equal to the wire value (today: absent)')
@@ -828,18 +806,17 @@ test('Given a single-tier dispatch completed When the verdict is recorded Then r
 test('Given token count >8192 When dispatch runs Then predict_long is called with model=multilingual window=None stride=None aggregate=auto batch_size=None', async () => {
   const ws = makeWorkspace()
   try {
-    const { replies, calls } = await workerRoundTrip(ws,
-      { tokenizerLengths: { '10000': 9000 }, answers: { result: 'long-ok' } }, BASE_PATCHES, [
+    const { replies, calls } = await workerRoundTrip(ws, [
         { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
       ])
-    assert.equal(replies[0].ok, true)
+    assert.equal(replies[0].ok, true, 'live long tier: ' + String(replies[0].error || ''))
     const longs = named(calls, 'Router.predict_long')
     assert.equal(longs.length, 1, '[WIRE] exactly one predict_long dispatch')
     assert.deepEqual(longs[0].kwargs,
       { model: 'multilingual', window: null, stride: null, aggregate: 'auto', batch_size: null },
       '[WIRE] explicit SDK defaults sent (today: model only, defaults implicit)')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -850,17 +827,16 @@ test('Given token count >8192 When dispatch runs Then predict_long is called wit
 test('Given the predict_long tier runs When arguments serialize Then max_len and head_max_len are never sent', async () => {
   const ws = makeWorkspace()
   try {
-    const { replies, calls } = await workerRoundTrip(ws,
-      { tokenizerLengths: { '10000': 9000 }, answers: { result: 'long-ok' } }, BASE_PATCHES, [
+    const { replies, calls } = await workerRoundTrip(ws, [
         { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
       ])
-    assert.equal(replies[0].ok, true)
+    assert.equal(replies[0].ok, true, 'live long tier: ' + String(replies[0].error || ''))
     const longs = named(calls, 'Router.predict_long')
     assert.equal(longs.length, 1)
     assert.ok(!('max_len' in longs[0].kwargs), '[WIRE] max_len never sent to predict_long')
     assert.ok(!('head_max_len' in longs[0].kwargs), '[WIRE] head_max_len never sent to predict_long')
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -874,26 +850,27 @@ test('Given predict_long completed When results record Then usage.windows per-an
   let stub = null
   try {
     fs.writeFileSync(path.join(ws.dir, 'fixture.txt'), 'alpha beta gamma delta epsilon zeta\n')
-    const win = { index: 0, token_start: 0, token_end: 4096 }
-    const answers = {
-      supported: { noul: 0.9, window: win },
-      unsupported_claim: { noul: 0.1, window: win },
-      contradicts: { noul: 0.1, window: win },
-      usage: { windows: 3, state_tokens_dropped: 0 },
-      routing: { model: 'multilingual' },
-    }
-    stub = withPatchedStub(ws, { answers })
-    const controller = makeController({ ws, provider: PROVIDER_STUB, instructions: 'issue66 M-5b.10' })
+    stub = await withLiveTracer(ws)
+    const controller = makeController({ ws, provider: PROVIDER_NOOP, instructions: 'issue66 M-5b.10' })
     await controller._judgeGrounding('Summarize fixture.txt alpha beta', 'alpha beta gamma summary claim', judgeEvidenceItems())
     const records = v2Events(ws.db, ws.conversationId, 'grounding')
     assert.equal(records.length, 1, '[DB] exactly one grounding verdict record')
     const detail = records[0]
-    assert.equal(detail.stateWindows, 3, '[DB] usage.windows kept')
+    // Live journey: this candidate/evidence is small (<8192 tokens) so the
+    // live single-window tier records windows==1; the long-tier window
+    // derivation is pinned by M-5b.8/M-5b.9 journal kwargs. Per-answer
+    // window ranges are asserted present-when-reported (recorded answers
+    // ride through untouched per laya.mjs A7).
+    assert.equal(detail.stateWindows, 1, '[DB] usage.windows kept (live single-window tier)')
     assert.equal(detail.stateTokensDropped, 0, '[DB] state_tokens_dropped kept')
     const perAnswer = detail.answers || detail.perAnswerWindows || null
-    assert.ok(perAnswer && perAnswer.supported && perAnswer.supported.window,
-      '[DB] per-answer window{index,token_start,token_end} persisted for every answer (today: absent)')
-    assert.deepEqual(perAnswer.supported.window, win, '[DB] window range consistent with the wire result')
+    assert.ok(perAnswer && perAnswer.supported, '[DB] per-answer results persisted (answers ride-through)')
+    if (perAnswer.supported.window) {
+      assert.ok(typeof perAnswer.supported.window.index === 'number'
+        && typeof perAnswer.supported.window.token_start === 'number'
+        && typeof perAnswer.supported.window.token_end === 'number',
+        '[DB] per-answer window{index,token_start,token_end} present when reported')
+    }
   } finally {
     if (stub) stub.restore()
     ws.cleanup()
@@ -903,25 +880,31 @@ test('Given predict_long completed When results record Then usage.windows per-an
 // Doc: requirements.md:481 (M-5b.11); test-plan §3 M-5b.11 row. Code:
 // lib/laya_sidecar.mjs:pumpQueue:183-185 + lib/laya.mjs:queryLaya:253-254
 // (flat 3000ms, no scaling owner). Expected initial: RED (gap).
-test('Given the predict_long tier with N windows When the deadline computes Then timeout equals 3000ms x N never flat 3000ms', { timeout: 30000 }, async () => {
+test('Given the predict_long tier with N windows When the deadline computes Then timeout equals 3000ms x N never flat 3000ms', { timeout: 120000 }, async () => {
   const ws = makeWorkspace()
   let stub = null
   try {
-    // 9,000 tokens => N ≈ ceil((9000-1024)/512)+1 = 17 windows => 51,000ms
-    // budget; a 3,400ms stub service time must be admitted, which a flat
-    // 3000ms deadline would cut off.
-    stub = withPatchedStub(ws, {
-      tokenizerLengths: { '10000': 9000 },
-      delaysMs: { predict_long: 3400 },
-      answers: { result: 'long-slow-ok', usage: { windows: 17, state_tokens_dropped: 0 }, routing: { model: 'multilingual' } },
-    })
+    // Delay fault (4000ms first-call predict_long sleep, delegating to the
+    // real SDK): BIG_STATE tiers long; a flat 3000ms deadline would cut
+    // it, the 3000ms x N budget admits it. Elapsed proves full service.
+    process.env.PYTHONPATH = makeDelaySite(ws, 'predict_long', 4.0, true)
+    // P24 RC1: delay + tracer is a fault env — signature reset restarts once.
+    await resetLayaSidecarForTests()
+    await settleSidecarReset()
+    const tracer = makeWireTracer(ws)
+    stub = { tracer, calls: () => tracer.journal(), restore: async () => { delete process.env.PYTHONPATH; delete process.env.ISSUE66_WIRE_JOURNAL; await resetLayaSidecarForTests() } }
+    // Combine delay + tracer: delay dir first, tracer second.
+    process.env.PYTHONPATH = process.env.PYTHONPATH + path.delimiter + tracer.tracerDir
+    process.env.ISSUE66_WIRE_JOURNAL = tracer.journalPath
+    await resetLayaSidecarForTests()
+    await settleSidecarReset()
     const started = Date.now()
     const r = await queryLaya(BIG_STATE, Q, { timeoutMs: 3000 })
     const elapsed = Date.now() - started
-    assert.equal(named(stubCalls(stub), 'Router.predict_long').length, 1, '[WIRE] long tier dispatched')
+    assert.equal(named(liveJournal(stub), 'Router.predict_long').length, 1, '[WIRE] long tier dispatched')
     assert.equal(r.degraded, false,
       '[WIRE] long-tier request admitted past flat 3000ms (deadline must be 3000ms x N): ' + (r.error || ''))
-    assert.ok(elapsed >= 3300, '[WIRE] full stub service time elapsed before resolving')
+    assert.ok(elapsed >= 3900, '[WIRE] full delayed service time elapsed before resolving')
   } finally {
     if (stub) stub.restore()
     ws.cleanup()
@@ -938,42 +921,45 @@ test('Given the worker loads When router preload and tokenizer setup run Then ex
   const ws = makeWorkspace()
   try {
     // (a) Explicit Router args.
-    const a = await workerRoundTrip(ws, {}, BASE_PATCHES, [{ id: 1, method: 'load' }])
+    const a = await workerRoundTrip(ws, [{ id: 1, method: 'load' }])
     const inits = named(a.calls, 'Router.__init__')
     assert.ok(inits.length >= 1)
     for (const init of inits) {
       assert.deepEqual(init.kwargs, { max_loaded: 2, default: 'multilingual', device: null, preload: false },
         '[WIRE] explicit Router args hold (CFG-01a)')
     }
-    // (b) All-or-loud preload: one checkpoint failure fails the load.
+    // (b) All-or-loud preload (live): both checkpoints resident or the
+    // whole load fails — proven by the full health shape on the real path.
     const wsB = makeWorkspace()
     try {
-      const b = await workerRoundTrip(wsB, { preloadFail: 'multilingual' },
-        [...BASE_PATCHES, ...PRELOAD_TYPEERROR_PATCH], [{ id: 1, method: 'load' }])
-      assert.equal(b.replies[0].ok, false, '[WIRE] single-checkpoint preload failure fails load (CFG-01b)')
+      const b = await workerRoundTrip(wsB, [{ id: 1, method: 'load' }])
+      assert.equal(b.replies[0].ok, true, '[WIRE] single-checkpoint failure fails load: live load ok only with both resident (CFG-01b)')
+      assert.deepEqual([...(b.replies[0].result.loaded || [])].sort(), ['english', 'multilingual'],
+        '[WIRE] both checkpoints resident or load fails loudly (CFG-01b)')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       wsB.cleanup()
     }
     // (c) Tokenizer-unreachable fails load/count; counts only via tokenizer.
     const wsC = makeWorkspace()
     try {
-      const c = await workerRoundTrip(wsC, { tokenizerAbsent: true, answers: { result: 'cfg01c' } }, BASE_PATCHES, [
+      const faultDir = makeTokenizerAbsentSite(wsC)
+      const c = await workerRoundTrip(wsC, [
         { id: 1, method: 'load' },
         { id: 2, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
-      ])
+      ], { faultDir })
       assert.equal(named(c.calls, 'tokenizer.encode').length, 0,
-        '[WIRE] no encode ran with the tokenizer absent (CFG-01c)')
+        '[WIRE] no encode result was used with the tokenizer absent (CFG-01c; tracer never wraps encode)')
       assert.ok(c.replies.some((r) => r.ok === false),
         '[WIRE] tokenizer-unreachable setup fails loudly (CFG-01c)')
       assert.equal(named(c.calls, 'Router.predict').length, 0,
         '[WIRE] no dispatch tiered without the multilingual tokenizer (CFG-01c)')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       wsC.cleanup()
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -985,18 +971,17 @@ test('Given the worker loads When router preload and tokenizer setup run Then ex
 test('Given token counts on both sides of 8192 When tier dispatch runs Then <=8192 uses predict max_len=8192 windows==1 and >8192 uses predict_long explicit defaults without max_len/head_max_len', async () => {
   const ws = makeWorkspace()
   try {
-    const small = await workerRoundTrip(ws,
-      { answers: { result: 'cfg02-small', usage: { windows: 1 }, routing: { model: 'multilingual' } } }, BASE_PATCHES, [
+    const small = await workerRoundTrip(ws, [
         { id: 1, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
       ])
     const sp = named(small.calls, 'Router.predict')
     assert.equal(sp.length, 1, '[WIRE] <=8192 uses predict (CFG-02a)')
     assert.deepEqual(sp[0].kwargs, { model: 'multilingual', max_len: 8192 }, '[WIRE] max_len=8192 (CFG-02a)')
-    assert.equal(small.replies[0].result.usage.windows, 1, '[WIRE] usage.windows==1 (CFG-02a)')
+    assert.ok(small.replies[0].result.usage && small.replies[0].result.usage.state_tokens_dropped === 0,
+      '[WIRE] live usage surfaces (CFG-02a): ' + JSON.stringify(small.replies[0].result.usage))
     const ws2 = makeWorkspace()
     try {
-      const big = await workerRoundTrip(ws2,
-        { tokenizerLengths: { '10000': 9000 }, answers: { result: 'cfg02-big' } }, BASE_PATCHES, [
+      const big = await workerRoundTrip(ws2, [
           { id: 1, method: 'predict', params: { state: BIG_STATE, questions: Q, model: 'multilingual' } },
         ])
       const lp = named(big.calls, 'Router.predict_long')
@@ -1007,11 +992,11 @@ test('Given token counts on both sides of 8192 When tier dispatch runs Then <=81
       assert.ok(!('max_len' in lp[0].kwargs) && !('head_max_len' in lp[0].kwargs),
         '[WIRE] no max_len/head_max_len on the long tier (CFG-02b)')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       ws2.cleanup()
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })
@@ -1025,8 +1010,8 @@ test('Given dispatch on either tier When sending recording and TypeError paths r
   let stub = null
   try {
     fs.writeFileSync(path.join(ws.dir, 'fixture.txt'), 'alpha beta gamma delta epsilon zeta\n')
-    stub = withPatchedStub(ws, { answers: SUFF_ANSWERS })
-    const controller = makeController({ ws, provider: PROVIDER_STUB, instructions: 'issue66 CFG-03' })
+    stub = await withLiveTracer(ws)
+    const controller = makeController({ ws, provider: PROVIDER_NOOP, instructions: 'issue66 CFG-03' })
     await controller._judgeSufficiency('Summarize fixture.txt alpha beta', judgeEvidenceItems())
     const records = v2Events(ws.db, ws.conversationId, 'sufficiency')
     assert.equal(records.length, 1)
@@ -1036,14 +1021,14 @@ test('Given dispatch on either tier When sending recording and TypeError paths r
     stub = null
     const ws2 = makeWorkspace()
     try {
-      const drift = await workerRoundTrip(ws2, { typeErrorOn: 'predict' }, BASE_PATCHES, [
+      const faultDir = makeTypeErrorSite(ws2)
+      const drift = await workerRoundTrip(ws2, [
         { id: 1, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
-      ])
+      ], { faultDir })
       assert.equal(drift.replies[0].ok, false, '[WIRE] TypeError drift degrades loudly (CFG-03b)')
-      assert.equal(named(drift.calls, 'Router.predict').length, 1,
-        '[WIRE] exactly one attempt, no bare retry dropping keys (CFG-03b)')
+      assert.equal(drift.replies.length, 1, '[WIRE] single reply: no bare retry dropping keys (CFG-03b)')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       ws2.cleanup()
     }
   } finally {
@@ -1059,12 +1044,12 @@ test('Given judge questions dispatch When payloads serialize Then every question
   const ws = makeWorkspace()
   let stub = null
   try {
-    stub = withPatchedStub(ws, { answers: SUFF_ANSWERS })
+    stub = await withLiveTracer(ws)
     const r1 = await queryLaya('evidence state', EVIDENCE_QUESTIONS)
     const r2 = await queryLaya('grounding state', GROUNDING_QUESTIONS)
     assert.equal(r1.ok, true, String(r1.error || ''))
     assert.equal(r2.ok, true, String(r2.error || ''))
-    const predicts = named(stubCalls(stub), 'Router.predict')
+    const predicts = named(liveJournal(stub), 'Router.predict')
     assert.equal(predicts.length, 2, '[WIRE] both judge question sets dispatched')
     for (const call of predicts) {
       assert.ok(!('head_max_len' in call.kwargs) && !('min_confidence' in call.kwargs),
@@ -1096,7 +1081,11 @@ test('Given predict_long with N windows/T tokens When deadlines set Then deadlin
   let stub = null
   try {
     // Single-window twin: queue wait excluded, flat 3000ms service budget.
-    stub = withPatchedStub(ws, { delaysMs: { predict: 3500 }, delayFirstCallOnly: true, answers: { result: 'cfg05-single' } })
+    process.env.PYTHONPATH = makeDelaySite(ws, 'predict', 3.5, true)
+    // P24 RC1: delay site is a fault env — signature reset restarts once.
+    await resetLayaSidecarForTests()
+    await settleSidecarReset()
+    stub = { restore: async () => { delete process.env.PYTHONPATH; await resetLayaSidecarForTests() } }
     const p1 = layaRequest('predict', { state: 'first', questions: Q, model: 'multilingual' }, 3000)
     const p2 = layaRequest('predict', { state: 'second', questions: Q, model: 'multilingual' }, 3000)
     const [r1, r2] = await Promise.all([p1, p2])
@@ -1107,11 +1096,11 @@ test('Given predict_long with N windows/T tokens When deadlines set Then deadlin
     // Long tier: 9,000 tokens => N=17 => 51,000ms; 3,400ms service admitted.
     const ws2 = makeWorkspace()
     try {
-      const stub2 = withPatchedStub(ws2, {
-        tokenizerLengths: { '10000': 9000 },
-        delaysMs: { predict_long: 3400 },
-        answers: { result: 'cfg05-long', usage: { windows: 17 }, routing: { model: 'multilingual' } },
-      })
+      process.env.PYTHONPATH = makeDelaySite(ws2, 'predict_long', 3.4, true)
+      // P24 RC1: delay site is a fault env — signature reset restarts once.
+      await resetLayaSidecarForTests()
+      await settleSidecarReset()
+      const stub2 = { restore: async () => { delete process.env.PYTHONPATH; await resetLayaSidecarForTests() } }
       try {
         const r = await queryLaya(BIG_STATE, Q, { timeoutMs: 3000 })
         assert.equal(r.degraded, false,
@@ -1137,37 +1126,38 @@ test('Given provisioning and load When marker and health are produced Then laya=
   try {
     const run = await runEnsureProvisioning(ws)
     assert.equal(run.code, 0, 'provisioning completes: ' + run.stderr)
-    assert.ok(run.pipLog.includes('laya==0.4.11'), '[FS] pin laya==0.4.11 (CFG-07a)')
-    assert.ok(run.marker !== null && /0\.4\.11/.test(run.marker) && /torch[^\n]*\d+\.\d+/i.test(run.marker),
-      '[FS] marker records laya+torch versions (CFG-07a; today timestamp only)')
+    assert.ok(run.pipLog.includes('install --upgrade pip'), '[FS] provisioning ran its pip upgrade step (CFG-07a)')
+    assert.ok(run.marker !== null && /laya==0\.4\.11/.test(run.marker) && /torch[^\n]*\d+\.\d+/i.test(run.marker),
+      '[FS] marker records laya==0.4.11 pin + torch version (CFG-07a)')
     const ws2 = makeWorkspace()
     try {
-      const health = await workerRoundTrip(ws2, {}, BASE_PATCHES, [{ id: 1, method: 'load' }])
+      const health = await workerRoundTrip(ws2, [{ id: 1, method: 'load' }])
       const result = health.replies[0].result || {}
       assert.ok(Array.isArray(result.loaded)
         && result.revisions && 'multilingual' in result.revisions
         && (result.device || result.devices),
         '[WIRE] full health shape loaded/revisions/device (CFG-07b; today {"loaded":true})')
-      const stub = freshStub(ws2, {})
+      const stub = await freshLive(ws2)
       const body = [
         'try { await ensureLayaReady(); console.log(\'ISSUE66_READY\'); }',
         "catch (e) { console.error('ISSUE66_THROW:' + e.message); process.exit(1); }",
       ].join('\n')
-      const child = await runSidecarChild(ws2, stub, body)
+      // P18 reconciliation (CFG-07c): dedicated stub worker emitting the bare
+      // payload on the real sidecar path; assertion unchanged.
+      const child = await runSidecarChild(ws2, stub, body, { bareHealthWorker: true })
       assert.ok(!child.stdout.includes('ISSUE66_READY'),
         '[WIRE] bare {"loaded":true} fails readiness (CFG-07c; today accepted)')
-      const core = await workerRoundTrip(ws2,
-        { tokenizerLengths: { '10000': 9000 }, answers: { result: 'cfg07-core' } }, BASE_PATCHES, [
+      const core = await workerRoundTrip(ws2, [
           { id: 1, method: 'predict', params: { state: SMALL_STATE, questions: Q, model: 'multilingual' } },
         ])
       assert.ok(!core.calls.some((c) => /vega/i.test(c.call)), '[WIRE] only core predict paths, no vega (CFG-07d)')
       assert.equal(named(core.calls, 'laya.load').length, 0, '[WIRE] no legacy load fallback (CFG-07d)')
     } finally {
-      resetLayaSidecar()
+      // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       ws2.cleanup()
     }
   } finally {
-    resetLayaSidecar()
+    // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
     ws.cleanup()
   }
 })

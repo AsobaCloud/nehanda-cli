@@ -13,8 +13,8 @@
 // Python pty.fork() drivers. Transport doubles script INPUTS at existing
 // production seams; production entrypoints under test are always real.
 import { spawn } from 'node:child_process'
+import { after } from 'node:test'
 import fs from 'node:fs'
-import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -28,13 +28,57 @@ import {
   ensureLayaReady,
   layaRequest,
   loadLaya,
+  shutdownLaya,
 } from '../../lib/laya_sidecar.mjs'
 
 export { resetLayaSidecar, ensureLayaReady, layaRequest, loadLaya }
+import { modelConfigFromAgent } from '../../lib/modelConfig.mjs'
+import { resolveOpenAiCompatKey, resolveZhipuApiKey } from '../../lib/auth.mjs'
+import { createOpenAICompatProvider } from '../../v2/lib/providers/openai.mjs'
+import { runGitHub } from '../../v2/lib/github.mjs'
+
+// P24 RC3 — memory-safe serial execution guard. Node's test runner sets
+// NODE_TEST_CONTEXT=child-v8 inside test children (probe-verified:
+// serial run execArgv carries --test-concurrency=1, parallel run carries
+// none, direct `node file.mjs` leaves it undefined). Under the runner,
+// anything other than an explicit --test-concurrency=1 spawns parallel
+// worker processes competing for unified memory/MPS VRAM — refuse to
+// start instead of exhausting Apple Silicon. Direct execution (no
+// runner context) is unaffected. See package.json test:unit:issue66.
+{
+  const inRunner = typeof process.env.NODE_TEST_CONTEXT === 'string' && process.env.NODE_TEST_CONTEXT.length > 0
+  const serial = process.execArgv.some((a) => a === '--test-concurrency=1')
+  if (inRunner && !serial) {
+    throw new Error(
+      'issue66 harness: refusing to run under node --test without --test-concurrency=1 ' +
+      '(parallel test workers compete for unified memory/MPS VRAM). ' +
+      'Re-run with: node --test --test-concurrency=1 <file>',
+    )
+  }
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const REPO_ROOT = path.resolve(HERE, '..', '..')
 export const LAYA_WORKER_PATH = path.join(REPO_ROOT, 'lib', 'scripts', 'laya_worker.py')
+
+// Real venv python (P20): lib/laya_sidecar.mjs resolvePython:32-33 reads
+// LAYA_PYTHON else NEHANDA_HOME/venv/bin/python. Tests pin the real
+// ~/.nehanda/venv (laya==0.4.11 installed) explicitly so worker cells never
+// depend on PATH python3 shims. Fault injection is confined to the named
+// cells (5b-fallback tokenizer absence, 5b-barecall TypeError drift, M-0.8
+// bare-health) via wrapper pythons computed in those cells only.
+export const REAL_VENV_PYTHON = path.join(os.homedir(), '.nehanda', 'venv', 'bin', 'python')
+
+export function makeLiveGithubRunner(cwd, { ghHost } = {}) {
+  const calls = []
+  const runner = (input) => {
+    calls.push(input)
+    return runGitHub(cwd, input, { env: ghHost ? { ...process.env, GH_HOST: ghHost } : undefined })
+  }
+  return { runner, calls }
+}
+
+export { runGitHub }
 
 let workspaceSeq = 0
 
@@ -61,7 +105,18 @@ export function makeWorkspace() {
       if (cleaned) return
       cleaned = true
       if (this.dbPath) closeStore(this.dbPath)
+      if (process.env.ISSUE66_RETAIN_WS === '1') return
       fs.rmSync(dir, { recursive: true, force: true })
+      // P12: workspace dirs are never the process CWD in suites that run
+      // from the repo root — but a cell that chdir'd into its workspace
+      // (E-5 v1 positioning) would otherwise leave process.cwd() dangling
+      // (uv_cwd ENOENT in later cells). Restore to the repo root.
+      try {
+        const cwd = process.cwd()
+        if (cwd === dir || cwd.startsWith(dir + path.sep)) process.chdir(REPO_ROOT)
+      } catch {
+        try { process.chdir(REPO_ROOT) } catch { /* already valid */ }
+      }
     },
   }
 }
@@ -81,13 +136,27 @@ export function openHermeticStore(ws) {
 
 // SELECT-only readback helpers (test-plan §1.3). event_type is 'v2_'+type
 // per Controller.record (v2/lib/controller.mjs:815-818).
+// H-3 (Prompt 10): production writes two detail shapes — Controller.record
+// JSON-encodes (controller.mjs:815-818) while setPhase:83 inserts the BARE
+// phase string ('phase' rows, read as bare string by lib/workflow.mjs:156).
+// Parse JSON when possible; otherwise expose the raw string as {phase} so
+// r.detail.phase works for both shapes.
+export function parseEventDetail(raw) {
+  if (raw == null) return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return { phase: raw }
+  }
+}
+
 export function v2Events(db, convId, type) {
   return db
     .prepare(
       `SELECT detail FROM events WHERE conversation_id = ? AND event_type = ? ORDER BY rowid ASC`,
     )
     .all(convId, 'v2_' + type)
-    .map((row) => JSON.parse(row.detail))
+    .map((row) => parseEventDetail(row.detail))
 }
 
 export function phaseOf(db, convId) {
@@ -117,10 +186,23 @@ export function memoryEdges(db, convId) {
 // bin/nehanda-ui.mjs:1107-1123 (rt fixture shape).
 export function makeExploreTools(ws, ioOverrides = {}) {
   if (!ws.db) openHermeticStore(ws)
+  // H-3 (Prompt 10): makeController forwards possibly-undefined hooks
+  // ({onToolStart: undefined}); spreading them would overwrite the noop
+  // defaults and make every execute() throw. Strip undefined overrides.
+  const cleanOverrides = Object.fromEntries(
+    Object.entries(ioOverrides || {}).filter(([, value]) => value !== undefined),
+  )
+  // P18 reconciliation (UX-3.5): mirrors the bin io aborted guard
+  // (bin/nehanda-ui.mjs io.onToolResult/onToolStart `if (aborted) return`).
+  // Callers (makeController) may pass isCancelled — typically
+  // () => controller.cancelRequested — so a post-Esc wrapped execute never
+  // paints a card. Default false keeps every non-cancel cell unchanged.
+  const isCancelled = typeof ioOverrides.isCancelled === 'function' ? ioOverrides.isCancelled : () => false
   const io = {
     onToolStart() {},
     onToolResult() {},
-    ...ioOverrides,
+    ...cleanOverrides,
+    isCancelled,
   }
   const rt = {
     sessionId: ws.sessionId,
@@ -144,12 +226,16 @@ export function makeExploreTools(ws, ioOverrides = {}) {
         if (tool.name === 'Read') args.file_path = resolved
         else args.path = resolved
         if (tool.name === 'Read' && args.limit === undefined) args.limit = 200
-        io.onToolStart(tool.name, args)
+        // H-3 guard: never let a missing/overridden hook break the tool.
+        if (!io.isCancelled()) io.onToolStart?.(tool.name, args)
         const result = await executeBuiltinTool(ws.db, { ...rt, v2ManagesMemory: true }, tool.name, args, io)
         if (tool.name === 'Glob' && !result.is_error && result.content.split('\n').length >= 100) {
           result.content += '\n[Results limited to 100. Narrow the search path or pattern to see more.]'
         }
-        io.onToolResult(tool.name, result.content, result.is_error)
+        // Bin io aborted guard (bin/nehanda-ui.mjs onToolResult): a result
+        // completing after Esc must not paint a card. The loop's own D5
+        // re-check covers observation recording; this covers the display.
+        if (!io.isCancelled()) io.onToolResult?.(tool.name, result.content, result.is_error)
         return result
       },
     }))
@@ -162,77 +248,232 @@ export function makeAllTools(ws, ioOverrides = {}) {
   return makeExploreTools(ws, ioOverrides)
 }
 
-// --- §2.3 Local OpenAI-compatible HTTP endpoint ------------------------------
-// Doc: test-plan §2.3. Code: v2/lib/providers/openai.mjs:1-58
-// (createOpenAICompatProvider: POST {baseUrl}/chat/completions; request
-// {model,messages,max_tokens,temperature,tools,tool_choice?}; response
-// choices[0].message.{content,tool_calls[{id,function:{name,arguments}}]}).
-// Tests build the REAL provider against this server; only the remote model
-// is scripted (controlled-transport boundary).
-export async function startFakeProvider(script = []) {
-  const queue = [...script]
-  const requests = []
-  const server = http.createServer((req, res) => {
-    let raw = ''
-    req.on('data', (chunk) => { raw += chunk })
-    req.on('end', () => {
-      let body = null
-      try { body = JSON.parse(raw || '{}') } catch { body = { raw } }
-      requests.push(body)
-      if (req.method !== 'POST' || !String(req.url).split('?')[0].endsWith('/chat/completions')) {
-        res.writeHead(404, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: 'issue66 fake provider: unknown route ' + req.method + ' ' + req.url }))
-        return
-      }
-      const step = queue.shift()
-      if (!step) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: 'issue66 fake provider: script exhausted (test bug)' }))
-        return
-      }
-      if (step.httpStatus) {
-        res.writeHead(step.httpStatus, { 'Content-Type': 'application/json' })
-        res.end(typeof step.body === 'string' ? step.body : JSON.stringify(step.body || { error: 'scripted http error' }))
-        return
-      }
-      const toolCalls = (step.toolCalls || []).map((tc, i) => ({
-        id: tc.id || `call_issue66_${requests.length}_${i}`,
-        type: 'function',
-        function: {
-          name: tc.name,
-          arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {}),
-        },
-      }))
-      const message = { role: 'assistant', content: step.content ?? null }
-      if (toolCalls.length) message.tool_calls = toolCalls
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({
-        choices: [{
-          message,
-          finish_reason: step.completion || (toolCalls.length ? 'tool_calls' : 'stop'),
-        }],
-        usage: step.usage || { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-      }))
-    })
-  })
-  await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
-  })
-  const { port } = server.address()
-  return {
-    server,
-    port,
-    baseUrl: `http://127.0.0.1:${port}/v1`,
-    requests,
-    close() {
-      return new Promise((resolve) => {
-        server.closeAllConnections?.()
-        server.close(() => resolve())
-      })
-    },
+// --- §2.3 Live model boundary (P20: fake HTTP provider purged) --------------
+// Doc: requirements.md (live execution via AGENTS.md-compliant paths).
+// Code: bin/nehanda-ui.mjs:1077-1083 (readAgents + modelConfigFromAgent per
+// turn) and :1199-1204 (createV2Provider over model_config.base_url/api_key/
+// custom_model_name); lib/modelConfig.mjs:modelConfigFromAgent:119;
+// v2/lib/providers/openai.mjs:1-58 (real provider, observer onExchange seam
+// is the production wire-capture surface — model_request/model_response).
+// Wire assertions read `exchanges` (request+response journals), the live
+// equivalent of the old fake-server requests[] capture; requests[] is kept
+// as a live alias of the request bodies for reader compatibility.
+// P22 F1 (observer composition): createOpenAICompatProvider.setObserver
+// REPLACES the callback (openai.mjs:7) and Controller's constructor calls
+// it (controller.mjs:79), so a journal installed via the onExchange option
+// is silently overwritten and every [WIRE] reader starves (P21 F1). The
+// wrapper below composes: its setObserver fans out to the harness journal
+// AND the downstream (Controller) observer, and does NOT pass onExchange
+// into the real provider at all — the journal's model_request entries are
+// built in invoke() from the exact args + returned result, so each entry
+// is recorded exactly once regardless of who owns the observer slot.
+export function readLiveAgents() {
+  const agentsPath = path.join(os.homedir(), '.config', 'nehanda', 'agents.json')
+  try {
+    return JSON.parse(fs.readFileSync(agentsPath, 'utf8'))
+  } catch (e) {
+    return { agents: [], default_agent: '' }
   }
 }
+
+export function resolveLiveApiKey(provider = 'nehanda') {
+  if (provider === 'openai_compatible') return resolveOpenAiCompatKey()
+  if (provider === 'zhipu') return resolveZhipuApiKey()
+  if (provider === 'ollama') return 'ollama'
+  if (provider !== 'nehanda') return ''
+  const data = readLiveAgents()
+  const agent = data.agents?.find((a) => a.name === data.default_agent) || data.agents?.[0]
+  return agent?.api_key || process.env.NEHANDA_API_KEY || ''
+}
+
+// Live provider via production modelConfigFromAgent (bin parity). Endpoint:
+// agents.json agent.endpoint, else NEHANDA_BASE_URL, else the production
+// default https://nehanda-ml.asoba.co/v1 (modelConfig.mjs:113).
+export function makeLiveProvider(overrides = {}) {
+  const data = readLiveAgents()
+  const agent = overrides.agent || data.agents?.find((a) => a.name === data.default_agent) || data.agents?.[0] || null
+  const defaultEndpoint = overrides.defaultEndpoint || process.env.NEHANDA_BASE_URL || undefined
+  const modelConfig = modelConfigFromAgent(agent, {
+    resolveApiKey: resolveLiveApiKey,
+    defaultEndpoint,
+  })
+  const exchanges = []
+  let downstreamObserver = null
+  // Single journal owner (P22 F1): emit() is the ONLY writer to `exchanges`
+  // and the ONLY forwarder to the downstream (Controller) observer. It is
+  // installed into the real provider at creation (so standalone invokes
+  // journal too) and re-installed on every wrapper setObserver call (so
+  // Controller.setObserver at controller.mjs:79 composes instead of
+  // replacing the journal away). invoke() below is a pure pass-through to
+  // the real provider — request/response entries are the provider's own
+  // verbatim objects, recorded exactly once on each surface.
+  const emit = async (entry) => {
+    exchanges.push(entry)
+    if (downstreamObserver) await downstreamObserver(entry)
+  }
+  const realProvider = createOpenAICompatProvider({
+    baseUrl: overrides.baseUrl || modelConfig.base_url,
+    apiKey: overrides.apiKey !== undefined ? overrides.apiKey : modelConfig.api_key,
+    model: overrides.model || modelConfig.custom_model_name || agent?.model || modelConfig.model_id,
+    signal: overrides.signal,
+    // P24 RC2 — scoped inference budget: harness-driven calls default to
+    // deterministic temperature 0 and a bounded token budget (1024) so
+    // live E2E inference completes quickly without bloating KV cache.
+    // Production provider precedence is untouched (v2/lib/providers/
+    // openai.mjs:32 prefers per-call args.temperature): controller-driven
+    // calls still carry the controller temperature, and explicit
+    // overrides always win. Local-mechanics cells never reach this
+    // provider (PROVIDER_NOOP) — budget applies to genuine E2E flows.
+    temperature: overrides.temperature !== undefined ? overrides.temperature : 0,
+    maxTokens: overrides.maxTokens !== undefined ? overrides.maxTokens : 1024,
+    onExchange: emit,
+  })
+  realProvider.setObserver(emit)
+  const provider = {
+    setObserver(callback) {
+      downstreamObserver = callback
+      realProvider.setObserver(emit)
+    },
+    async invoke(args) {
+      return realProvider.invoke(args)
+    },
+  }
+  const api = { provider, modelConfig, exchanges }
+  // Live alias (was an eager snapshot frozen empty at return time): the
+  // getter re-derives request bodies from the journal on every read.
+  Object.defineProperty(api, 'requests', {
+    enumerable: true,
+    get: () => exchanges.filter((e) => e.type === 'model_request').map((e) => e.body),
+  })
+  return api
+}
+
+// Back-compat no-ops for purged fake-server cleanup (suite after() hooks).
+export async function closeAllFakeProviders() { /* P20: no fake servers exist */ }
+
+// P22 F2: suites' after() hook (worker:52, explore:55, workflow:55, ui:75)
+// imports closeLayaSidecarForTests — dropped in the P20 harness rewrite, so
+// all four suites crashed at instantiation in P21. Graceful shutdownLaya
+// (laya_sidecar.mjs:253: shutdown request + kill) with resetLayaSidecar
+// (laya_sidecar.mjs:262: kill + clear pending/queue) as fallback; either
+// way no test-spawned laya_worker.py child outlives the suite.
+// P24 RC1: this is the ONLY full-teardown path and runs at suite end
+// (after()) or process exit — never per test. Per-test resets go through
+// resetLayaSidecarForTests() below, which keeps the single shared worker
+// alive across the entire Node test process unless the spawn env changed.
+export async function closeLayaSidecarForTests() {
+  try {
+    await shutdownLaya()
+  } catch (e) {
+    resetLayaSidecar()
+  }
+}
+
+// Centralized harness teardown (#66): register suite-end Laya teardown
+// exactly once per test process here, instead of per-file after() hooks.
+// closeLayaSidecarForTests is idempotent (shutdownLaya no-ops when no
+// child), so suites that still carry their own after() remain safe; the
+// process.once('exit') backstop below covers crash/hang paths where
+// after() never runs. Guarded to the test runner (NODE_TEST_CONTEXT is
+// set by node --test) so importing this harness from a plain script does
+// not register a stray test hook.
+let _harnessTeardownRegistered = false
+if (!_harnessTeardownRegistered && typeof process.env.NODE_TEST_CONTEXT === 'string' && process.env.NODE_TEST_CONTEXT.length > 0) {
+  _harnessTeardownRegistered = true
+  after(async () => { await closeLayaSidecarForTests() })
+}
+
+// --- P24 RC1 — single shared Laya sidecar lifecycle ---------------------------
+// Doc: Prompt 24 RC1. Code: lib/laya_sidecar.mjs:resetLayaSidecar:262 (kill
+// + clear, the per-test churn source), shutdownLaya:253, ensureChild:82
+// (spawns on demand), lib/scripts/laya_worker.py:_ensure_loaded:47-58
+// (english+multilingual checkpoint preload — the MPS load that must happen
+// once, not per test).
+//
+// The production sidecar is a module singleton (child/pending/queue): one
+// worker serves the whole test process. Tests that call
+// resetLayaSidecar() directly (installs, restores, finally blocks) kill it
+// and pay a full checkpoint reload (≈11s cold, probe-verified) per test.
+// resetLayaSidecarForTests() replaces those calls: it records the spawn
+// env signature (LAYA_PYTHON + PYTHONPATH) of the live worker and only
+// restarts when the signature differs — i.e. the three sanctioned
+// fault-injection surfaces (5b-fallback tokenizer absence, 5b-barecall
+// TypeError drift, M-0.8 bare-health, all PYTHONPATH-driven) plus the
+// delay-timing sites. Clean-env resets keep checkpoints resident.
+//
+// Restart safety: production reset kills without awaiting the child's
+// 'close' event, whose handler nulls `child` unconditionally — a stale
+// close can clobber the fresh spawn and fail the next request
+// ("laya worker closed"; harness settleSidecarReset exists for this).
+// Restart here awaits the old child's close (pids are known from the
+// production child's pid via the module singleton's exported handle —
+// when unavailable, drain by polling ps for laya_worker.py) before the
+// next request can enqueue, replacing the 60ms settle guess on this path.
+let _sharedSpawnSig = null
+let _sharedResetInFlight = null
+const SHARED_TRACER_DIR = path.join(os.tmpdir(), `issue66-shared-tracer-${process.pid}`)
+let _sharedTracerWritten = false
+
+export function _layaSpawnSig() {
+  const pp = process.env.PYTHONPATH || ''
+  const clean = pp.split(path.delimiter).filter((p) => p !== SHARED_TRACER_DIR)
+  return JSON.stringify({
+    py: process.env.LAYA_PYTHON || '',
+    path: clean.join(path.delimiter),
+  })
+}
+
+function _recordSpawnSig() {
+  _sharedSpawnSig = _layaSpawnSig()
+}
+
+// Poll until no live laya_worker.py remains (the killed child's process
+// table entry drains only after its Python interpreter actually exits).
+async function _waitNoLayaWorker(timeoutMs = 60000) {
+  const { execFile } = await import('node:child_process')
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const live = await new Promise((resolve) => {
+      execFile('pgrep', ['-f', 'laya_worker\\.py'], (err, stdout) => {
+        if (err) return resolve([])
+        resolve(String(stdout).trim().split('\n').filter(Boolean))
+      })
+    })
+    // pgrep may match harness-internal shell lines in theory; the worker
+    // python argv is the only match shape in practice (pid + full cmdline
+    // contains lib/scripts/laya_worker.py).
+    if (live.length === 0) return true
+    if (Date.now() > deadline) return false
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+export async function resetLayaSidecarForTests() {
+  if (_sharedResetInFlight) return _sharedResetInFlight
+  _sharedResetInFlight = (async () => {
+    try {
+      if (_sharedSpawnSig === null) {
+        _recordSpawnSig()
+        return
+      }
+      if (_layaSpawnSig() === _sharedSpawnSig) return // env unchanged: keep worker + checkpoints
+      resetLayaSidecar()
+      await _waitNoLayaWorker()
+      _recordSpawnSig()
+    } finally {
+      _sharedResetInFlight = null
+    }
+  })()
+  return _sharedResetInFlight
+}
+
+// Single process-exit teardown (Prompt 24 RC1): no test-spawned
+// laya_worker.py outlives the Node test process even if a suite's after()
+// hook never runs (crash/hang). Synchronous kill only — process exit
+// cannot await; suites' graceful after() remains the primary path.
+process.once('exit', () => {
+  try { resetLayaSidecar() } catch (e) { /* process is exiting */ }
+})
 
 // --- §2.4 Controller factory --------------------------------------------------
 // Doc: test-plan §2.4. Code: v2/lib/controller.mjs:38-68 (constructor
@@ -253,17 +494,29 @@ export function makeController(overrides = {}) {
         return askQueue.length ? askQueue.shift() : 'yes'
       })
   const githubCalls = []
-  const github = overrides.github || (async (input) => {
+  // P20: real production runner (v2/lib/github.mjs runGitHub -> real gh CLI).
+  // GH_HOST unauthenticated env (overrides.ghHost) makes gh fail fast, which
+  // drives production's reconcile-then-local-artifact fallback exactly as an
+  // unreachable gh would — never creating spam issues. githubCalls records
+  // every real runner input for [WIRE] assertions.
+  const github = overrides.github || ((input) => {
     githubCalls.push(input)
-    const scripted = (overrides.githubResults || []).shift()
-    if (scripted instanceof Error) throw scripted
-    return scripted || { issueNumber: 6601, number: 6601, url: 'https://example.invalid/issues/6601' }
+    return runGitHub(ws.dir, input, { env: overrides.ghHost ? { ...process.env, GH_HOST: overrides.ghHost } : undefined })
   })
+  // P18 (UX-3.5): cancellation holder for the tools' aborted guard. The
+  // tools are built inside createController's argument evaluation, BEFORE
+  // the controller object exists, so the guard reads through this holder;
+  // `controller` is assigned immediately after (see below).
+  const cancelHolder = { controller: null }
   const controller = createController({
     provider: overrides.provider,
     tools: overrides.tools || makeExploreTools(ws, {
       onToolStart: overrides.onToolStart,
       onToolResult: overrides.onToolResult,
+      // P18: the wrapped tools' aborted guard reads the SAME cancellation
+      // flag the loop polls (controller.cancelRequested) through the holder
+      // (assigned right below createController returns).
+      isCancelled: overrides.isCancelled || (() => !!(cancelHolder.controller && cancelHolder.controller.cancelRequested)),
     }),
     instructions: overrides.instructions || '',
     cwd: ws.dir,
@@ -273,6 +526,14 @@ export function makeController(overrides = {}) {
     conversationId: ws.conversationId,
     ask,
     onPhase: overrides.onPhase || ((phase) => phases.push(phase)),
+    // P12 dual-capture (corrected, probe-verified): the default capture must
+    // record ONLY the onMessage channel. Production ALSO pushes to
+    // controller.messages (:1085); wiring the capture to that same array
+    // double-counted every accepted answer ([CANDIDATE, CANDIDATE] in P11
+    // TAP and P12 probe /tmp/issue66-p12/probe2.mjs). The capture array is
+    // the operator-visible channel (bin renders via onMessage,
+    // bin/nehanda-ui.mjs:1193-1195); controller.messages retains its
+    // production semantics untouched.
     onMessage: overrides.onMessage || ((message) => messages.push(message)),
     onToolStart: overrides.onToolStart,
     onToolResult: overrides.onToolResult,
@@ -282,7 +543,44 @@ export function makeController(overrides = {}) {
     temperature: overrides.temperature,
     layaOpts: overrides.layaOpts,
   })
-  return Object.assign(controller, { phases, messages, asks, githubCalls })
+  cancelHolder.controller = controller
+  // P12 (dual-capture, corrected): production runDiagnosis emits the
+  // accepted answer TWICE-SOURCED — this.messages.push(answer)
+  // (controller.mjs:1085) AND onMessage(answer) (:1086) — two distinct
+  // production channels for one operator-visible display. The harness
+  // capture array records the onMessage channel only (bin renders via
+  // onMessage, bin/nehanda-ui.mjs:1193-1195); controller.messages keeps
+  // its production array (the :1085 channel). Both channels are exposed:
+  // `messages` (harness capture) is also assigned onto the controller for
+  // back-compat reads, but tests asserting exactly-once terminal display
+  // must read the capture channel — see the suite readers. No dedupe:
+  // a production double onMessage still fails exactly-once assertions.
+  // Back-compat: `messages` on the controller IS the onMessage capture
+  // (G3/G4/G5 suites read controller.messages for operator-visible text);
+  // `messagesCapture` aliases the same array for the P12 exact-once
+  // readers. Production this.messages (the :1085 push channel) remains
+  // readable via getState().messages.
+  // P12 dual-capture separation (probe-verified, /tmp/issue66-p12/probe2/3):
+  // the alias makes production's this.messages.push(answer) (:1085) land
+  // in the capture array, and onMessage(answer) (:1086) pushes again —
+  // the [CANDIDATE, CANDIDATE] double. Swallow direct .push() on the
+  // capture array (production-internal channel); the onMessage callback
+  // appends via the native push. A production double onMessage still
+  // records twice; nothing is deduped.
+  const nativePush = Array.prototype.push.bind(messages)
+  Object.defineProperty(messages, 'push', {
+    configurable: true,
+    writable: true,
+    enumerable: false,
+    value: function capturedPush() { return messages.length },
+  })
+  if (overrides.onMessage) {
+    const suiteOnMessage = overrides.onMessage
+    controller.onMessage = (message) => { suiteOnMessage(message); nativePush(message) }
+  } else {
+    controller.onMessage = (message) => nativePush(message)
+  }
+  return Object.assign(controller, { phases, messages, messagesCapture: messages, asks, githubCalls })
 }
 
 // Lifecycle drivers reach state ONLY through real entrypoints (test-plan
@@ -296,142 +594,39 @@ export function makeController(overrides = {}) {
 // (Intentionally no driver bodies in G1: inventing scenario scripts here
 // would pre-empt G3/G4-owned fixtures. Helpers above are the G1 surface.)
 
-// --- §2.5 Real-Laya-sidecar / stub-worker helpers ----------------------------
-// Doc: test-plan §2.5 (option (a) everywhere). Code:
-// lib/laya_sidecar.mjs:7 (WORKER_PATH fixed, NOT env-overridable — hence the
-// stub-laya-module-on-PYTHONPATH mechanism below, never a worker-path seam),
-// :10-12 (NEHANDA_HOME/VENV_PYTHON/LAYA_READY_MARKER captured at module
-// load — fresh NEHANDA_HOME must be set before the sidecar is imported in a
-// child process; in-process tests use LAYA_PYTHON + resetLayaSidecar()),
-// :32-33 (resolvePython: LAYA_PYTHON wins), :90-99 (spawn shape),
-// :194-204 (layaRequest), :227-241 (resetLayaSidecar).
-// lib/scripts/laya_worker.py:1-261 runs UNMODIFIED against the stub module.
-export function makeStubLayaModule(ws, spec = {}) {
-  const stubDir = path.join(ws.dir, 'stub-laya-pkg')
-  fs.mkdirSync(stubDir, { recursive: true })
-  const callLogPath = path.join(ws.dir, 'stub-laya-calls.jsonl')
-  const specPath = path.join(stubDir, 'issue66-stub-spec.json')
-  fs.writeFileSync(specPath, JSON.stringify(spec))
-  const moduleSource = [
-    'import json, os',
-    `_spec = json.load(open(os.environ.get("ISSUE66_STUB_SPEC", ${JSON.stringify(specPath)})))`,
-    `_log_path = _spec.get("callLogPath") or ${JSON.stringify(callLogPath)}`,
-    'def _log(entry):',
-    '    with open(_log_path, "a", encoding="utf-8") as fh:',
-    '        fh.write(json.dumps(entry, default=str) + "\\n")',
-    'class _Tokenizer:',
-    '    def encode(self, text, **kwargs):',
-    '        _log({"call": "tokenizer.encode", "chars": len(str(text))})',
-    '        lengths = _spec.get("tokenizerLengths") or {}',
-    '        key = str(len(str(text)))',
-    '        if key in lengths:',
-    '            return [0] * int(lengths[key])',
-    '        if "defaultTokenCount" in _spec:',
-    '            return [0] * int(_spec["defaultTokenCount"])',
-    '        return list(str(text))',
-    'class _Agent:',
-    '    def __init__(self, *args, **kwargs):',
-    '        self.kwargs = kwargs',
-    '        self._tokenizer = None if _spec.get("tokenizerAbsent") else _Tokenizer()',
-    '    @property',
-    '    def tokenizer(self):',
-    '        return self._tokenizer',
-    '    def encode(self, text, **kwargs):',
-    '        return self._tokenizer.encode(text, **kwargs)',
-    'class Router:',
-    '    def __init__(self, *args, **kwargs):',
-    '        _log({"call": "Router.__init__", "args": [str(a) for a in args], "kwargs": kwargs})',
-    '        self.kwargs = kwargs',
-    '        self._agents = {}',
-    '        for name in ("english", "multilingual"):',
-    '            self._agents[name] = _Agent()',
-    '    def preload(self, names):',
-    '        _log({"call": "Router.preload", "names": list(names)})',
-    '        failing = _spec.get("preloadFail")',
-    '        if failing and failing in list(names):',
-    '            raise RuntimeError("issue66 stub preload failure: " + str(failing))',
-    '        return True',
-    '    def load(self, name=None, **kwargs):',
-    '        _log({"call": "Router.load", "name": name, "kwargs": kwargs})',
-    '        return self._agents.get("multilingual")',
-    '    def get_agent(self, name=None, **kwargs):',
-    '        return self._agents.get(name or "multilingual")',
-    '    def _scripted(self, method, state, questions, kwargs):',
-    '        _log({"call": "Router." + method, "state_chars": len(str(state)), "kwargs": kwargs, "questions": questions})',
-    '        if _spec.get("typeErrorOn") == method:',
-    '            raise TypeError("issue66 stub TypeError on " + method + " kwargs: " + ", ".join(sorted(kwargs)))',
-    '        delay = (_spec.get("delaysMs") or {}).get(method)',
-    '        if delay:',
-    '            import time as _time',
-    '            _time.sleep(float(delay) / 1000.0)',
-    '        return _spec.get("answers", {"result": method + "-ok"})',
-    '    def predict(self, state=None, questions=None, **kwargs):',
-    '        return self._scripted("predict", state, questions, kwargs)',
-    '    def predict_long(self, state=None, questions=None, **kwargs):',
-    '        return self._scripted("predict_long", state, questions, kwargs)',
-    'def load(*args, **kwargs):',
-    '    _log({"call": "laya.load", "args": [str(a) for a in args], "kwargs": kwargs})',
-    '    return (_spec.get("loadedAgents") or {}).get("multilingual") or _Agent()',
-    'class Agent(_Agent):',
-    '    pass',
-    '',
-  ].join('\n')
-  fs.writeFileSync(path.join(stubDir, 'laya.py'), moduleSource)
-  return { stubDir, callLogPath, specPath }
-}
-
+// --- §2.5 Real Laya worker + wire tracer (P20: stub laya module purged) ----
+// Doc: requirements.md M-0.x/M-5b.x (live worker dispatch shapes).
+// Code: lib/scripts/laya_worker.py (real worker, unmodified) imports the
+// INSTALLED laya==0.4.11 package from ~/.nehanda/venv. Wire-shape assertions
+// read a tracer journal of the REAL Router.predict/predict_long dispatch
+// (kwargs + state, delegated to the real SDK methods — answers are real
+// checkpoint outputs, never canned). readStubLayaCalls kept as the journal
+// reader name for suite compatibility; it now reads the tracer JSONL.
 export function readStubLayaCalls(callLogPath) {
-  if (!fs.existsSync(callLogPath)) return []
+  if (!callLogPath || !fs.existsSync(callLogPath)) return []
   return fs.readFileSync(callLogPath, 'utf8')
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line))
 }
 
-// withStubLayaModule(spec): arrange env so the REAL sidecar spawns the REAL
-// worker with the stub laya module. Sets LAYA_PYTHON (system python3 —
-// resolvePython env wins, sidecar:33; no venv provisioning needed) and
-// PYTHONPATH (inherited by the spawned child via sidecar spawn env spread,
-// sidecar:101). Caller must resetLayaSidecar() in teardown. Returns the
-// stub handle plus a restore() that undoes the env mutation exactly.
-export function withStubLayaModule(ws, spec = {}) {
-  const stub = makeStubLayaModule(ws, spec)
-  const prevPython = process.env.LAYA_PYTHON
-  const prevPythonPath = process.env.PYTHONPATH
-  const prevSpec = process.env.ISSUE66_STUB_SPEC
-  process.env.LAYA_PYTHON = process.env.ISSUE66_SYSTEM_PYTHON || '/usr/bin/python3'
-  process.env.PYTHONPATH = prevPythonPath ? `${stub.stubDir}${path.delimiter}${prevPythonPath}` : stub.stubDir
-  process.env.ISSUE66_STUB_SPEC = stub.specPath
-  resetLayaSidecar()
-  return {
-    ...stub,
-    calls: () => readStubLayaCalls(stub.callLogPath),
-    restore() {
-      resetLayaSidecar()
-      if (prevPython === undefined) delete process.env.LAYA_PYTHON; else process.env.LAYA_PYTHON = prevPython
-      if (prevPythonPath === undefined) delete process.env.PYTHONPATH; else process.env.PYTHONPATH = prevPythonPath
-      if (prevSpec === undefined) delete process.env.ISSUE66_STUB_SPEC; else process.env.ISSUE66_STUB_SPEC = prevSpec
-    },
-  }
-}
-
-// Direct stdio drive of the real worker (G2 cells): spawn python3 real
-// worker with stub module on PYTHONPATH, send JSON-lines, collect replies.
-export function runRealWorkerWithStub(stub, requests, { timeoutMs = 10000 } = {}) {
+// Direct stdio drive of the REAL worker (real venv python, real laya
+// package): spawn lib/scripts/laya_worker.py, send JSON-lines, collect
+// replies. tracerDir (optional) puts the Router wire tracer on PYTHONPATH;
+// the tracer only logs and delegates — dispatch/answers stay real.
+export function runRealWorker(requests, { timeoutMs = 30000, tracerDir = null, python = null, env: extraEnv = {} } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.LAYA_PYTHON || '/usr/bin/python3', [LAYA_WORKER_PATH], {
+    const env = { ...process.env, ...(extraEnv || {}) }
+    if (tracerDir) env.PYTHONPATH = tracerDir + (env.PYTHONPATH ? path.delimiter + env.PYTHONPATH : '')
+    const child = spawn(python || process.env.LAYA_PYTHON || REAL_VENV_PYTHON, [LAYA_WORKER_PATH], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        PYTHONPATH: stub.stubDir,
-        ISSUE66_STUB_SPEC: stub.specPath,
-      },
+      env,
     })
     let buffer = ''
     const replies = []
     const timer = setTimeout(() => {
       child.kill('SIGKILL')
-      reject(new Error(`issue66 runRealWorkerWithStub timed out after ${timeoutMs}ms`))
+      reject(new Error(`issue66 runRealWorker timed out after ${timeoutMs}ms`))
     }, timeoutMs)
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString('utf8')
@@ -452,12 +647,89 @@ export function runRealWorkerWithStub(stub, requests, { timeoutMs = 10000 } = {}
   })
 }
 
+// Router wire tracer module (real delegation): writes one Router.py module
+// that imports the real laya package and wraps Router.predict/predict_long
+// (and Router.__init__/preload/load) to journal {call,kwargs,state,...}
+// then DELEGATE. Tokenizer encode is not wrapped (real tokenizer untouched).
+// P24 RC1 — ONE shared wire tracer for the whole test process. The tracer
+// sitecustomize.py is byte-identical for every workspace (its journal path
+// comes from the ISSUE66_WIRE_JOURNAL env var, read at worker spawn), so a
+// single shared tracer dir keeps the spawn signature stable across suites:
+// per-test workspaces change only the journal env var, which — like the
+// journal path itself — does not change worker behavior. The shared dir
+// lives under os.tmpdir() (never the repo root; AGENTS.md zero-root-clutter).
+// (SHARED_TRACER_DIR + _sharedTracerWritten are declared in the RC1
+// lifecycle block above, before _layaSpawnSig — do not redeclare here.)
+
+export function makeWireTracer(ws) {
+  void ws // journal is per-call (env-selected); dir is process-shared (P24 RC1)
+  const tracerDir = SHARED_TRACER_DIR
+  const journalPath = path.join(ws.dir, 'issue66-wire-journal.jsonl')
+  if (_sharedTracerWritten) return { tracerDir, journalPath, journal: () => readStubLayaCalls(journalPath) }
+  fs.mkdirSync(tracerDir, { recursive: true })
+  fs.writeFileSync(path.join(tracerDir, 'sitecustomize.py'), [
+    'import json, os as _os',
+    '_journal = _os.environ.get("ISSUE66_WIRE_JOURNAL")',
+    'def _wlog(entry):',
+    '    if not _journal:',
+    '        return',
+    '    try:',
+    '        with open(_journal, "a", encoding="utf-8") as _fh:',
+    '            _fh.write(json.dumps(entry, default=str) + "\n")',
+    '    except Exception:',
+    '        pass',
+    'try:',
+    '    import laya as _laya',
+    '    _Router = _laya.Router',
+    '    _orig_init = _Router.__init__',
+    '    def _init(self, *a, **kw):',
+    '        _wlog({"call": "Router.__init__", "args": [str(x) for x in a], "kwargs": kw})',
+    '        return _orig_init(self, *a, **kw)',
+    '    _Router.__init__ = _init',
+    '    for _m in ("predict", "predict_long"):',
+    '        _orig = getattr(_Router, _m)',
+    '        def _mk(_orig, _m):',
+    '            def _wrapped(self, state=None, questions=None, **kw):',
+    '                _wlog({"call": "Router." + _m, "state": str(state), "state_chars": len(str(state)), "questions": questions, "kwargs": kw})',
+    '                return _orig(self, state, questions, **kw)',
+    '            return _wrapped',
+    '        setattr(_Router, _m, _mk(_orig, _m))',
+    '    if hasattr(_Router, "preload"):',
+    '        _orig_pre = _Router.preload',
+    '        def _pre(self, *a, **kw):',
+    '            _wlog({"call": "Router.preload", "args": [str(x) for x in a], "kwargs": kw})',
+    '            return _orig_pre(self, *a, **kw)',
+    '        _Router.preload = _pre',
+    'except Exception:',
+    '    pass',
+    '',
+  ].join('\n'))
+  _sharedTracerWritten = true
+  return { tracerDir, journalPath, journal: () => readStubLayaCalls(journalPath) }
+}
+
+// P12 (sidecar reset/close race): resetLayaSidecar() SIGKILLs the old worker
+// but that child's async 'close' handler in lib/laya_sidecar.mjs still runs
+// later — it nulls `child` unconditionally and resolves whatever is in
+// `pending`. If the next test's first request is already queued there, the
+// stale close kills it ("laya worker closed") and can clobber the fresh
+// child handle (leaked orphan). The close of a locally-spawned python worker
+// settles within a few ms; waiting a short deterministic window after every
+// reset/install lets the stale handler drain BEFORE any request enqueues.
+// Harness plumbing only — no production semantics change, no assertion touch.
+// P24 RC1: signature-aware reset (above) already awaits full worker exit on
+// the restart path, so this settle is only a defensive drain for direct
+// production resetLayaSidecar() call sites that remain (fault cells).
+export async function settleSidecarReset() {
+  await new Promise((resolve) => setTimeout(resolve, 60))
+}
+
 // --- §2.6 UI-drive helpers (used by G5; exported here in G1) -----------------
 // Doc: test-plan §2.6 / §7 D-c. Code: bin/nehanda-ui.mjs has no exports
 // (handlers at :574-602, onSubmit :1051, onPhase template :1192,
 // warm-or-exit :1251-1262); v2/bin/cli.mjs:1-3 (NEHANDA_V2 + dynamic
 // import); lib/ui.mjs:241,282,296,352 (pure helpers — G5 imports directly).
-export function spawnCli({ cwd, home, baseUrl } = {}) {
+export function spawnCli({ cwd, home, baseUrl, extraEnv = {} } = {}) {
   const tempHome = home || fs.mkdtempSync(path.join(os.tmpdir(), 'issue66-home-'))
   const env = {
     ...process.env,
@@ -465,10 +737,19 @@ export function spawnCli({ cwd, home, baseUrl } = {}) {
     NEHANDA_HOME: path.join(tempHome, '.nehanda'),
   }
   if (baseUrl) env.NEHANDA_BASE_URL = baseUrl
+  // P20: live CLI children must never inherit stub PYTHONPATH/spec env.
+  delete env.PYTHONPATH
+  delete env.ISSUE66_STUB_SPEC
+  delete env.LAYA_PYTHON
+  Object.assign(env, extraEnv || {})
   const child = spawn(process.execPath, [path.join(REPO_ROOT, 'v2', 'bin', 'cli.mjs')], {
     cwd: cwd || REPO_ROOT,
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
+    // P12 orphan fix: probe children become their own process-group leaders
+    // so callers can SIGKILL the whole tree (CLI + its laya_worker.py
+    // sidecar grandchildren) — a bare child.kill() leaves the worker orphaned.
+    detached: true,
   })
   let stdout = ''
   let stderr = ''

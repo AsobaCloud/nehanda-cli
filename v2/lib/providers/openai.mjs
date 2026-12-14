@@ -1,3 +1,5 @@
+import { estimateMessagesTokens, clampMaxTokens } from '../../../lib/openaiCompat.mjs'
+
 export function createOpenAICompatProvider(options) {
   const baseUrl = options.baseUrl
   const apiKey = options.apiKey
@@ -14,10 +16,17 @@ export function createOpenAICompatProvider(options) {
           toolDefs.push({ type: 'function', function: { name: t.name, description: t.description, parameters: t.schema } })
         }
       }
+      // Request-boundary clamp (#66 live blocker): same conservative
+      // /3 + 2048-buffer estimate as lib/openaiCompat.mjs, so
+      // input + max_tokens <= context - 1024 on every v2 turn too.
+      const _requested = options.maxTokens || 4096
+      const _est = estimateMessagesTokens(messages, toolDefs)
+      const _ctx = Number(options.contextTokens) || Number(options.num_ctx) || 32768
       const body = {
         model,
         messages,
-        max_tokens: options.maxTokens || 4096,
+        max_tokens: clampMaxTokens(_requested, _est, _ctx),
+        temperature: typeof args.temperature === 'number' ? args.temperature : (typeof options.temperature === 'number' ? options.temperature : 0.2),
         tools: toolDefs.length > 0 ? toolDefs : undefined
       }
       if (args.toolChoice) {

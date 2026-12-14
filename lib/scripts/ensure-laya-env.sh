@@ -28,7 +28,7 @@ fi
 
 if [[ "$need_install" -eq 1 ]]; then
   echo "[laya-env] installing laya + torch (~808 MB download — this is a one-time setup, please wait)" >&2
-  "$PIP" install 'laya' 'torch' --progress-bar on
+  "$PIP" install 'laya==0.4.11' 'torch' --progress-bar on
 fi
 
 # Hard verify imports
@@ -48,9 +48,17 @@ PY
 "$PY" - <<'PY'
 import sys
 from laya import Router
-Router()
+Router(max_loaded=2, default="multilingual", device=None, preload=False)
 print("[laya-env] Router() constructible", file=sys.stderr)
 PY
 
-date -u +"%Y-%m-%dT%H:%M:%SZ" > "$MARKER"
+# Marker records the pinned laya requirement + installed torch version (not
+# a timestamp alone) so readiness consumers can tell exactly which build was
+# provisioned (#66 Batch A / A1; M-0.4: "marker records laya==0.4.11").
+TORCH_VER="$("$PY" -c 'import torch; print(getattr(torch, "__version__", "unknown"))')"
+{
+  echo "laya==0.4.11"
+  echo "torch==${TORCH_VER}"
+  date -u +"%Y-%m-%dT%H:%M:%SZ"
+} > "$MARKER"
 echo "$PY"

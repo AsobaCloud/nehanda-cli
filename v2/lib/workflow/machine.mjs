@@ -23,7 +23,7 @@ const RETRY_TRANSITIONS = {
   diagnose: ['explore'],
   create_issue: ['diagnose'],
   create_tests: ['create_issue'],
-  planning: ['create_tests'],
+  planning: ['create_tests', 'planning'],
   implement: ['planning'],
   verify: ['implement'],
   safety: ['verify'],

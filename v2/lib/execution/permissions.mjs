@@ -1,4 +1,5 @@
 import path from 'node:path'
+import fs from 'node:fs'
 import { toolAdmissionForPhase } from '../workflow/machine.mjs'
 import { resolveWithinWorkspace } from './sandbox.mjs'
 
@@ -30,7 +31,14 @@ export function canWritePath(phase, filePath, options) {
   if (!canUseTool('Write', phase) && !canUseTool('Edit', phase)) return false
   const workspace = opts.workspace
   if (!workspace) throw new Error('workspace required for write authorization')
-  const resolved = resolveWithinWorkspace(filePath, workspace)
+  // Workspace-relative targets resolve against the workspace (not CWD) so
+  // they reach the phase policy below; absolute targets and symlink escapes
+  // still throw from canonical resolution (WG-02).
+  let target = filePath
+  if (!path.isAbsolute(target)) {
+    try { fs.realpathSync(target) } catch (e) { target = path.join(workspace, target) }
+  }
+  const resolved = resolveWithinWorkspace(target, workspace)
   if (phase === 'create_tests') return isTestPath(workspace, resolved)
   if (phase === 'implement') {
     if (isTestPath(workspace, resolved)) return false

@@ -42,6 +42,7 @@ import {
 } from '../lib/modelPicker.mjs'
 import { openStore, withTransaction } from '../lib/store.mjs'
 import { ensureLayaReady } from '../lib/laya_sidecar.mjs'
+import { createRepoMap } from '../lib/repoMap.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT  = path.resolve(__dirname, '..')
@@ -778,6 +779,11 @@ async function handleCommand(cmd, bridge) {
     ].join('\n') })
     return
   }
+  if (name === '/map') {
+    const result = await createRepoMap(process.cwd())
+    bridge.addMessage({ role: result.ok ? 'system' : 'error', text: '  ' + result.message })
+    return
+  }
   if (name === '/clear') {
     bridge.clearMessages()
     bridge.addMessage({ role: 'system', text: '  Conversation cleared.' })
@@ -1122,6 +1128,8 @@ bridge.onSubmit = async (text) => {
 
     const toolStarts  = new Map()
     const lastToolArgs = new Map()
+    const toolInFlight = new Set()
+    const toolPainted = new Set()
     const io = {
       write(chunk) {
         if (aborted) return
@@ -1139,6 +1147,13 @@ bridge.onSubmit = async (text) => {
       confirmBlock:           payload => bridge.confirmBlock(payload),
       onToolStart(name, args) {
         if (aborted) return
+        // D3 (#66): explore tools fire callbacks twice (wrapped execute +
+        // runAgentLoop via controller forwarding). Key in-flight displays
+        // by tool name so exactly one spinner update shows per execution;
+        // work-phase tools fire only via the loop and are unaffected.
+        if (toolInFlight.has(name)) return
+        toolInFlight.add(name)
+        toolPainted.delete(name)
         lastToolArgs.set(name, args)
         toolStarts.set(name, Date.now())
         const summary = summarizeToolArgs(name, args)
@@ -1146,6 +1161,14 @@ bridge.onSubmit = async (text) => {
       },
       onToolResult(name, c, err) {
         if (aborted) return
+        // D3 (#66): paint exactly one card per execution. The first result
+        // clears the in-flight entry and paints; a duplicate result for an
+        // already-painted execution is ignored. A standalone result with
+        // no start at all (v1 orphan-result paths in orchestrate) still
+        // paints, preserving prior behaviour.
+        if (toolPainted.has(name)) return
+        toolInFlight.delete(name)
+        toolPainted.add(name)
         const start = toolStarts.get(name)
         const duration = start ? Date.now() - start : null
         const args = lastToolArgs.get(name) || {}
@@ -1200,8 +1223,27 @@ bridge.onSubmit = async (text) => {
         else if (command[0] === '/done') v2.acknowledgeReset()
         else await v2.resumeRun()
       } else {
-        await v2.startRun(text)
-        await v2.continueWorkflow(text)
+        // UX Step 2 (#66): the operator decides whether this turn runs the
+        // governed SDLC. Declining falls through to a plain model answer —
+        // no governed run is started, no phase flips.
+        const gateAnswer = await io.ask('Use SDLC workflow (explore \u2192 diagnose \u2192 issue \u2192 tests \u2192 plan \u2192 code \u2192 verify \u2192 safety)? [Y/n] ')
+        // D1 (#66): a null/undefined answer (missing capability / cancelled
+        // ask) never authorizes governed work; an explicit empty answer
+        // (Enter) keeps the default-Y semantics.
+        const gateText = gateAnswer == null ? null : String(gateAnswer).trim().toLowerCase()
+        const useSdlc = gateAnswer != null && (gateText === '' || gateText === 'y' || gateText === 'yes')
+        if (useSdlc) {
+          await v2.startRun(text)
+          await v2.continueWorkflow(text)
+        } else {
+          io.println('SDLC declined \u2014 answering without the governed workflow.')
+          // D2 (#66): decline/cancel yields a plain model answer through
+          // the non-governed owner, streaming into fullText via io.write;
+          // no governed phase records are created. skipSdlcPrompt: the
+          // operator already answered this exact gate above -- asking
+          // again inside runUserTurn (idle phase) was a double prompt.
+          await runUserTurn(sessionDb, rt, text, io, { skipSdlcPrompt: true })
+        }
       }
     } else {
       await runUserTurn(sessionDb, rt, text, io)
@@ -1211,6 +1253,10 @@ bridge.onSubmit = async (text) => {
 
     const reply = stripThink(fullText)
     bridge.endAssistant({ role: 'assistant', text: reply })
+    // P-16 (#66): declined (non-SDLC) turns run under v2Mode, so SEARCH/
+    // REPLACE diff blocks in the reply are intentionally NOT applied —
+    // the [SDLC DISABLED] prompt tells the model to use Write/Edit tools
+    // directly. Only the v1 (non-v2) path applies text diffs.
     if (!v2Mode) applyDiffBlocks(reply, bridge)
     bridge.lastFailedText = null
 

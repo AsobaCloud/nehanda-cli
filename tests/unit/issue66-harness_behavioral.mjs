@@ -20,10 +20,9 @@ import {
   openHermeticStore,
   makeExploreTools,
   makeController,
-  startFakeProvider,
+  makeLiveProvider,
   v2Events,
 } from './issue66-harness.mjs'
-import { createOpenAICompatProvider } from '../../v2/lib/providers/openai.mjs'
 
 // SVG clause: none — harness self-check (§2.7), guards every later group.
 // Doc: .issues/66/test-plan.md §2.7. Code: lib/store.mjs:openStore:130;
@@ -32,12 +31,10 @@ import { createOpenAICompatProvider } from '../../v2/lib/providers/openai.mjs'
 // (Read branch); v2/lib/providers/openai.mjs:createOpenAICompatProvider:1-58;
 // bin/nehanda-ui.mjs:1164-1181 (explore-tools wiring replicated verbatim).
 test(
-  'Given a hermetic workspace When makeWorkspace makeController and the fake provider endpoint run Then a real Read returns file content and records a v2_task row',
+  'Given a hermetic workspace When makeWorkspace makeController and the live provider run Then a real Read returns file content and records a v2_task row',
   async (t) => {
     const ws = makeWorkspace()
-    const providerServer = await startFakeProvider([
-      { content: 'smoke completion' },
-    ])
+    const live = makeLiveProvider()
     let controller
     try {
       openHermeticStore(ws)
@@ -47,11 +44,7 @@ test(
 
       controller = makeController({
         ws,
-        provider: createOpenAICompatProvider({
-          baseUrl: providerServer.baseUrl,
-          apiKey: 'test',
-          model: 'issue66-fake',
-        }),
+        provider: live.provider,
         instructions: 'Issue66 harness smoke instructions.',
       })
 
@@ -69,9 +62,14 @@ test(
       const result = await readTool.execute({ file_path: fixtureRel })
 
       // [FS] fixture read content equals written bytes (real builtin Read).
+      // Production toolRead numbers lines (`1\t<line>` at tools:336-364), so
+      // the written bytes appear line-prefixed, never raw — assert the
+      // numbered form for each written line (H-3 follow-up, Prompt 10).
       assert.equal(result.is_error, false, 'Read must succeed in explore phase')
+      const numberedFixture = fixtureBytes.replace(/\n$/, '').split('\n')
+        .map((line, i) => `${i + 1}\t${line}`).join('\n')
       assert.ok(
-        String(result.content).includes(fixtureBytes),
+        String(result.content).includes(numberedFixture),
         'Read content must contain the exact fixture bytes written by the test',
       )
 
@@ -80,21 +78,24 @@ test(
       assert.equal(taskRows.length, 1, 'beginTask must record exactly one v2_task row')
       assert.equal(taskRows[0].task, 'issue66 harness smoke task')
 
-      // [WIRE] one captured /chat/completions request at the fake endpoint,
-      // produced by the REAL provider calling invoke() over real HTTP.
+      // [WIRE] one live /chat/completions exchange captured via the
+      // production provider observer (onExchange model_request), proving
+      // the REAL provider called the real configured endpoint over HTTP.
       const resp = await controller.provider.invoke({
-        messages: [{ role: 'user', content: 'smoke ping' }],
+        messages: [{ role: 'user', content: 'smoke ping: reply with the single word READY and nothing else' }],
         tools,
       })
-      assert.equal(resp.content, 'smoke completion')
-      assert.equal(providerServer.requests.length, 1)
-      assert.equal(providerServer.requests[0].model, 'issue66-fake')
+      assert.equal(resp.error, null, 'live provider invoke must not error')
+      assert.ok(typeof resp.content === 'string' && resp.content.length > 0,
+        'live model must return a non-empty completion (got: ' + String(resp.content) + ')')
+      const reqs = live.exchanges.filter((e) => e.type === 'model_request')
+      assert.equal(reqs.length, 1)
+      assert.equal(reqs[0].body.model, live.modelConfig.custom_model_name || live.modelConfig.model_id)
       assert.ok(
-        providerServer.requests[0].messages.some((m) => m.content === 'smoke ping'),
+        reqs[0].body.messages.some((m) => m.content === 'smoke ping: reply with the single word READY and nothing else'),
         'wire log must carry the exact request the test sent through the real provider',
       )
     } finally {
-      await providerServer.close()
       ws.cleanup()
     }
   },
