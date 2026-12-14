@@ -18,8 +18,8 @@ bold()  { printf '\033[1m%s\033[0m\n' "$*"; }
 warn()  { printf '\033[0;33m! WARNING:\033[0m %s\n' "$*" >&2; }
 die()   { printf '\033[0;31m✗ ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
-command -v node >/dev/null 2>&1 || die "node not found — install Node.js >= 20 first"
-command -v npm  >/dev/null 2>&1 || die "npm not found — install Node.js >= 20 first"
+command -v node >/dev/null 2>&1 || die "node not found — install Node.js >= 22 first"
+command -v npm  >/dev/null 2>&1 || die "npm not found — install Node.js >= 22 first"
 
 bold "Installing Nehanda CLI…"
 echo "  install dir: $INSTALL_DIR"
@@ -59,7 +59,7 @@ tar -xzf "$TMP_TARBALL" -C "$INSTALL_DIR"
 
 cat > "$INSTALL_DIR/bin/nehanda" <<LAUNCHER
 #!/bin/sh
-exec node "$HOME/.nehanda/bin/agent.mjs" "\$@"
+exec node "$HOME/.nehanda/v2/bin/cli.mjs" "\$@"
 LAUNCHER
 chmod +x "$INSTALL_DIR/bin/nehanda"
 

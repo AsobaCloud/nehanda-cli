@@ -13,8 +13,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-TEST_CMD="${NEHANDA_TEST_CMD:-node tests/unit/test-plan-gate-empty-retry.mjs}"
-PAYLOAD_FILES=(bin lib templates schema.sql package.json package-lock.json)
+TEST_CMD="${NEHANDA_TEST_CMD:-npm run test:unit:issue66}"
+PAYLOAD_FILES=(bin lib v2 templates schema.sql package.json package-lock.json)
 LABEL="Nehanda CLI Installer"
 
 green() { printf '\033[0;32m✓\033[0m %s\n' "$*"; }
@@ -23,7 +23,7 @@ die()   { printf '\033[0;31m✗ ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 bold "── 1/4 preconditions ──"
 # BG-3a: dirty tree refuses
-if [ -n "$(git status --porcelain -- bin lib templates schema.sql package.json package-lock.json)" ]; then
+if [ -n "$(git status --porcelain -- bin lib v2 templates schema.sql package.json package-lock.json)" ]; then
   die "refusing to build: payload sources are dirty — commit or stash first"
 fi
 # BG-3b: red suite refuses
@@ -74,6 +74,8 @@ for f in "${PAYLOAD_FILES[@]}"; do
 done
 grep -q retryEmptyPlanningTurn "$VERIFY/lib/orchestrate.mjs" || die "payload missing #11 fix"
 grep -q slashIdx "$VERIFY/bin/agent.mjs" || die "payload missing #12 fix"
+test -f "$VERIFY/v2/bin/cli.mjs" || die "payload missing v2 entry (2.0.0: nehanda bin)"
+test -f "$VERIFY/lib/version.mjs" || die "payload missing canonical version module"
 test -f "$VERIFY/install.sh" || die "payload missing install.sh"
 rm -rf "$VERIFY"
 green "payload diff clean"
