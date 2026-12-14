@@ -1,4 +1,5 @@
 import { startApp } from '../lib/app.mjs'
+import { getPackageVersion } from '../lib/version.mjs'
 import { Controller } from './lib/controller.mjs'
 import { createOpenAICompatProvider } from './lib/providers/openai.mjs'
 
@@ -32,7 +33,7 @@ export function main(config) {
   const provider = createOpenAICompatProvider(config)
   const controller = new Controller({ provider: provider })
   const app = startApp({
-    version: '1.6.0',
+    version: getPackageVersion(),
     provider: 'openai_compatible',
     wireModel: config.model,
     endpoint: config.baseUrl + '/chat/completions',
