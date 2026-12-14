@@ -250,17 +250,25 @@ test('T-3 eight reads + large Write + closing summary under strict 32768', async
     const stub = await startStub(provider, steps)
     try {
       const rt = makeRt(ws, provider, stub.url)
-      const { io, written } = makeIo()
+      const { io, written, printed } = makeIo()
       await runUserTurn(ws.db, rt, 'Read src1..src8 and write report.md summarizing them', io, { skipSdlcPrompt: true })
       // Strict window: stub 400 counter implied by completion + explicit est checks.
       for (const r of stub.requests) {
         assert.ok(r.est <= INPUT_BUDGET, `${provider}: est ${r.est} > ${INPUT_BUDGET}`)
         assert.ok(r.maxTokens >= 4096, `${provider}: max_tokens ${r.maxTokens} < 4096`)
         assert.ok(r.est + r.maxTokens <= CTX)
+        // role:'system' only at messages[0] (strict servers 400 otherwise).
+        assert.equal(r.body.messages[0]?.role, 'system', `${provider}: first message must be the sole system prompt`)
+        assert.ok(r.body.messages.slice(1).every(m => m.role !== 'system'), `${provider}: mid-conversation system message rejected by strict servers`)
       }
+      // Post-write closing request carries the user-role nudge naming the path.
+      const postWrite = stub.requests[stub.requests.length - 1]
+      assert.ok(postWrite.body.messages.slice(1).some(m => m.role === 'user' && String(m.content).includes('[System note: File written to report.md')), `${provider}: post-write nudge must be a role:user note naming the path`)
       const fileText = fs.readFileSync(path.join(ws.dir, 'report.md'), 'utf8')
       assert.equal(fileText, bigContent, `${provider}: file must be byte-identical`)
       assert.ok(written.join('').includes('Wrote report.md'), `${provider}: closing painted`)
+      // Deterministic receipt: exact path surfaced independent of model prose.
+      assert.ok(printed.join('\n').includes('✓ Written: report.md'), `${provider}: deterministic saved-file receipt missing`)
       assertPaired(ws.db, ws.sessionId)
     } finally { stub.server.close(); cleanupWs(ws) }
   }
