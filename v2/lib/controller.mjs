@@ -19,6 +19,7 @@ import * as coverageCollector from '../../lib/branch-coverage-collector.mjs'
 import * as github from './github.mjs'
 import * as laya from './memory/laya.mjs'
 import { THETA_SUFF, THETA_CONT } from '../../lib/jev_read.mjs'
+import { editNotebook, executeNotebook } from './notebook.mjs'
 
 
 function relativizePath(text, rootPath) {
@@ -501,6 +502,9 @@ export class Controller {
       const index = current.indexOf(args.old_string)
       if (index === -1) throw new Error('Edit old_string not found in ' + resolved)
       fs.writeFileSync(resolved, current.slice(0, index) + args.new_string + current.slice(index + args.old_string.length))
+    } else if (edit.tool === 'NotebookEdit') {
+      const nbRes = editNotebook(resolved, args)
+      if (nbRes.is_error) throw new Error(nbRes.content)
     } else {
       throw new Error('Unsupported edit tool: ' + edit.tool)
     }
@@ -961,11 +965,17 @@ export class Controller {
     const phase = this.phase
     const diagnosis = latestEvent(this.db, this.conversationId, 'diagnosis')
     const issue = latestEvent(this.db, this.conversationId, 'issue')
-    const readTools = this.tools.filter(tool => toolAdmissionForPhase(phase).includes(tool.name))
+    const hasNb = this.tools.some(t => t.name === 'NotebookRead')
+    const readTools = this.tools.filter(tool => toolAdmissionForPhase(phase, { notebook: hasNb }).includes(tool.name))
     const edits = [
       action('Write', 'Write a file within the authorized phase paths', { path: string, content: string }, args => this.applyEdit({ tool: 'Write', args })),
       action('Edit', 'Replace exact text within an authorized file', { path: string, old_string: string, new_string: string }, args => this.applyEdit({ tool: 'Edit', args })),
+      action('NotebookEdit', 'Insert, replace, delete, or move a cell in a Jupyter notebook', { path: string, operation: string, cell_id: string, index: { type: 'integer' }, cell_type: string, new_source: string }, args => this.applyEdit({ tool: 'NotebookEdit', args })),
     ]
+    const notebookExec = action('NotebookExecute', 'Execute a notebook cell, code snippet, or verify_clean run in a session kernel', { path: string, mode: string, cell_id: string, index: { type: 'integer' }, code: string, timeout_ms: { type: 'integer' } }, async (args) => {
+      const resolvedPath = args.path ? resolveWithinWorkspace(args.path, this.projectRoot) : undefined
+      return executeNotebook(Object.assign({}, args, { path: resolvedPath, session_id: this.conversationId }))
+    })
     let tools, instruction, next
     let stop = false
     // Evidence-based: on a prose (no-tool-call) retry, force the phase's finishing
@@ -991,7 +1001,7 @@ export class Controller {
       next = 'create_tests'
       toolChoice = { type: 'required' }
     } else if (phase === 'create_tests') {
-      tools = [...readTools, ...edits, action('RunTests', 'Execute the behavioral test command and capture actual RED', { command: string }, async ({ command }) => {
+      tools = [...readTools, ...edits, notebookExec, action('RunTests', 'Execute the behavioral test command and capture actual RED', { command: string }, async ({ command }) => {
         if (!testEvidence.prepareTestEvidenceCommand(command).runner) throw new Error('Test command denied: not a supported behavioral test runner (use node --test or pytest).')
         const result = await this.executeTestCommand(command)
         stop = result.classification === 'red'
@@ -1012,7 +1022,7 @@ export class Controller {
       next = 'implement'
       toolChoice = { type: 'function', function: { name: 'SubmitPlan' } }
     } else if (phase === 'implement') {
-      tools = [...readTools, ...edits, action('FinishImplementation', 'Record the production changes for verification', {}, () => {
+      tools = [...readTools, ...edits, notebookExec, action('FinishImplementation', 'Record the production changes for verification', {}, () => {
         this.completeImplementation()
         stop = true
         return { recorded: true }
@@ -1153,7 +1163,8 @@ export class Controller {
       priorRecall = recalled.evidence.filter(item => belongsToProject.get(item.id, project.project_dir))
       this.record({ type: 'memory_retrieval', evidence: priorRecall, stoppedReason: recalled.stoppedReason })
     }
-    const basePermitted = this.tools.filter((t) => toolAdmissionForPhase('explore').includes(t.name))
+    const hasNb = this.tools.some(t => t.name === 'NotebookRead')
+    const basePermitted = this.tools.filter((t) => toolAdmissionForPhase('explore', { notebook: hasNb }).includes(t.name))
     // AC-16 (#66 amendment 2026-12-11): duplicate Reads are served by their
     // existing owner lib/tools.mjs:toolRead (version-keyed cache serving the
     // actual content), active in v2 because v2ManagesMemory bypasses ingest

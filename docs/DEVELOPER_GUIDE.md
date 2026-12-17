@@ -1,5 +1,7 @@
 # Nehanda CLI Developer Guide — Model Evaluation and System-1 Diagnostics
 
+> **Deprecation Notice:** Nehanda CLI **v1** (`bin/agent.mjs`, `lib/orchestrate.mjs`, and `bin/nehanda-ui.mjs` without `NEHANDA_V2=1`) is **deprecated**. All active development and new features target **v2** (`v2/bin/cli.mjs` / `nehanda` / `NEHANDA_V2=1`; see [v2/README.md](../v2/README.md)).
+
 **Outcome:** Run a model through Nehanda's interactive TUI and collect observable L0–L5 evaluation evidence, or diagnose System-1/Jev-Mem with local logs and SQLite state.
 
 **Applies to:** macOS developer workstation with Node.js, a Nehanda checkout, Laya provisioned, and a configured provider. For Linux or remote operation, adapt paths and recheck shell commands.

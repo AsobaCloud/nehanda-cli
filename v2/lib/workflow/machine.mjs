@@ -49,10 +49,11 @@ export function canTransition(from, to) {
 // Class-level workspace tool admission. Path-level authorization (approved plan
 // paths, test-directory containment, symlink resolution) is enforced at dispatch
 // by execution/permissions.mjs, which also re-checks this admission.
-export function toolAdmissionForPhase(phase) {
-  if (phase === 'explore') return ['Read', 'Glob', 'Grep']
-  if (phase === 'create_tests') return ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash']
-  if (phase === 'implement') return ['Read', 'Glob', 'Grep', 'Write', 'Edit']
+export function toolAdmissionForPhase(phase, options) {
+  const withNb = Boolean(options && options.notebook)
+  if (phase === 'explore') return withNb ? ['Read', 'Glob', 'Grep', 'NotebookRead'] : ['Read', 'Glob', 'Grep']
+  if (phase === 'create_tests') return ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'NotebookRead', 'NotebookEdit', 'NotebookExecute']
+  if (phase === 'implement') return ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'NotebookRead', 'NotebookEdit', 'NotebookExecute']
   return []
 }
 

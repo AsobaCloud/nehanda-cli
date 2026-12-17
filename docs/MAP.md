@@ -389,3 +389,23 @@ Full operator documentation: [VLLM_TUNNEL.md](VLLM_TUNNEL.md).
 
 Behavioral proof: `tests/unit/vllm_tunnel_behavioral.mjs` (B1 happy path, B2/B3 fallback, B4 exhaustion, B6 cloud safety, B7 stale-port recovery, dry-run; stub ssh binds for real) and `tests/unit/vllm_tunnel_ubuntu_behavioral.mjs` (U1–U6 installer/templates side of both OSes, U8 canonical-wrapper smoke).
 
+---
+
+## Native v2 Research Jupyter Notebook Tooling (#72)
+
+Replaces the deprecated v1 Jupyter MCP workflow (#57) for `v2/` with native, zero-daemon tooling:
+
+- **Core module (`v2/lib/notebook.mjs`):**
+  - `readNotebook(filePath)`: parses `nbformat >= 4`, strips `image/*` / `application/*` base64 payloads into `[<mime> omitted (<N> bytes)]` placeholders, and returns indexed cells (`index`, `cell_id`, `cell_type`, `execution_count`, `source`, `outputs`).
+  - `editNotebook(filePath, { operation, cell_id, index, cell_type, new_source })`: surgical `insert`, `replace`, `delete`, and `move` operations preserving `nbformat >= 4` and metadata.
+  - `executeNotebook({ path, mode, cell_id, code, session_id, timeout_ms })`:
+    - `cell` / `code`: runs in a persistent per-`session_id` `jupyter_client.KernelManager` sidecar (`v2/lib/scripts/notebook_kernel.py`), saving `image/png` / `image/svg+xml` artifacts to `os.tmpdir()/nehanda-nb-artifacts/<session_id>/` and updating cell outputs/counts on disk.
+    - `verify_clean`: runs `nbclient.NotebookClient` top-to-bottom in a fresh kernel for clean reproducibility verification.
+    - `shutdown`: terminates the session kernel sidecar.
+- **Tool registration & governance:**
+  - `v2/lib/tools/index.mjs` registers `NotebookRead`, `NotebookEdit`, and `NotebookExecute`.
+  - `v2/lib/workflow/machine.mjs` (`toolAdmissionForPhase`): `explore` admits `NotebookRead`; `create_tests` and `implement` admit `NotebookRead`, `NotebookEdit`, and `NotebookExecute`.
+  - `v2/lib/execution/permissions.mjs` (`canWritePath`) and `v2/lib/controller.mjs` (`applyEdit`, `runWorkPhase`) enforce `resolveWithinWorkspace` and phase/plan-path containment.
+  - `bin/nehanda-ui.mjs` (`v2Mode`) forwards `NotebookRead` to `createController`.
+- **Behavioral proof:** `tests/unit/v2-notebook-tooling_behavioral.mjs` (AC-1 through AC-5).
+

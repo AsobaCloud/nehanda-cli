@@ -28,7 +28,7 @@ export function isTestPath(workspace, filePath) {
 // writes in Implement are denied. Implement writes require an approved plan path.
 export function canWritePath(phase, filePath, options) {
   const opts = options || {}
-  if (!canUseTool('Write', phase) && !canUseTool('Edit', phase)) return false
+  if (!canUseTool('Write', phase) && !canUseTool('Edit', phase) && !canUseTool('NotebookEdit', phase)) return false
   const workspace = opts.workspace
   if (!workspace) throw new Error('workspace required for write authorization')
   // Workspace-relative targets resolve against the workspace (not CWD) so

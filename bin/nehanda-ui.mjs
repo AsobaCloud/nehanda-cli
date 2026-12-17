@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { runUserTurn } from '../lib/orchestrate.mjs'
 import { anthropicToolDefinitions, executeBuiltinTool } from '../lib/tools.mjs'
 import { createController } from '../v2/lib/controller.mjs'
+import { findTool as findV2Tool } from '../v2/lib/tools/index.mjs'
 import { createOpenAICompatProvider as createV2Provider } from '../v2/lib/providers/openai.mjs'
 import { resolveWithinWorkspace } from '../v2/lib/execution/sandbox.mjs'
 import { loadInstructions } from '../lib/instructions.mjs'
@@ -1178,8 +1179,8 @@ bridge.onSubmit = async (text) => {
     }
 
     if (v2Mode) {
-      const v2 = createController({
-        tools: anthropicToolDefinitions().filter(tool => ['Read', 'Glob', 'Grep'].includes(tool.name)).map(tool => ({
+      const nbReadTool = findV2Tool('NotebookRead')
+      const exploreTools = anthropicToolDefinitions().filter(tool => ['Read', 'Glob', 'Grep'].includes(tool.name)).map(tool => ({
           name: tool.name, description: tool.description, schema: tool.input_schema,
           async execute(args) {
             const inputPath = tool.name === 'Read' ? args.file_path : args.path
@@ -1195,7 +1196,23 @@ bridge.onSubmit = async (text) => {
             io.onToolResult(tool.name, result.content, result.is_error)
             return result
           },
-        })),
+        }))
+      if (nbReadTool) {
+        exploreTools.push({
+          name: nbReadTool.name,
+          description: 'Read a Jupyter notebook with indexed cells and stripped base64 outputs.',
+          schema: nbReadTool.schema,
+          async execute(args) {
+            const resolved = resolveWithinWorkspace(path.resolve(rt.cwd, args.path || '.'), workspace)
+            io.onToolStart(nbReadTool.name, { path: resolved })
+            const result = await nbReadTool.execute({ path: resolved })
+            io.onToolResult(nbReadTool.name, JSON.stringify(result), Boolean(result?.is_error))
+            return result
+          },
+        })
+      }
+      const v2 = createController({
+        tools: exploreTools,
         provider: createV2Provider({
           baseUrl: modelConfig.base_url,
           apiKey: modelConfig.api_key,
