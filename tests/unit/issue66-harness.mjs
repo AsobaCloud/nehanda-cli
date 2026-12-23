@@ -416,10 +416,11 @@ let _sharedTracerWritten = false
 
 export function _layaSpawnSig() {
   const pp = process.env.PYTHONPATH || ''
-  const clean = pp.split(path.delimiter).filter((p) => p !== SHARED_TRACER_DIR)
+  const clean = pp.split(path.delimiter).filter(Boolean)
   return JSON.stringify({
     py: process.env.LAYA_PYTHON || '',
     path: clean.join(path.delimiter),
+    journal: process.env.ISSUE66_WIRE_JOURNAL || '',
   })
 }
 
@@ -452,11 +453,7 @@ export async function resetLayaSidecarForTests() {
   if (_sharedResetInFlight) return _sharedResetInFlight
   _sharedResetInFlight = (async () => {
     try {
-      if (_sharedSpawnSig === null) {
-        _recordSpawnSig()
-        return
-      }
-      if (_layaSpawnSig() === _sharedSpawnSig) return // env unchanged: keep worker + checkpoints
+      if (_sharedSpawnSig !== null && _layaSpawnSig() === _sharedSpawnSig) return // env unchanged: keep worker + checkpoints
       resetLayaSidecar()
       await _waitNoLayaWorker()
       _recordSpawnSig()
@@ -669,13 +666,13 @@ export function makeWireTracer(ws) {
   fs.mkdirSync(tracerDir, { recursive: true })
   fs.writeFileSync(path.join(tracerDir, 'sitecustomize.py'), [
     'import json, os as _os',
-    '_journal = _os.environ.get("ISSUE66_WIRE_JOURNAL")',
     'def _wlog(entry):',
+    '    _journal = _os.environ.get("ISSUE66_WIRE_JOURNAL")',
     '    if not _journal:',
     '        return',
     '    try:',
     '        with open(_journal, "a", encoding="utf-8") as _fh:',
-    '            _fh.write(json.dumps(entry, default=str) + "\n")',
+    '            _fh.write(json.dumps(entry, default=str) + "\\n")',
     '    except Exception:',
     '        pass',
     'try:',
@@ -686,12 +683,18 @@ export function makeWireTracer(ws) {
     '        _wlog({"call": "Router.__init__", "args": [str(x) for x in a], "kwargs": kw})',
     '        return _orig_init(self, *a, **kw)',
     '    _Router.__init__ = _init',
+    '    _depth = [0]',
     '    for _m in ("predict", "predict_long"):',
     '        _orig = getattr(_Router, _m)',
     '        def _mk(_orig, _m):',
     '            def _wrapped(self, state=None, questions=None, **kw):',
-    '                _wlog({"call": "Router." + _m, "state": str(state), "state_chars": len(str(state)), "questions": questions, "kwargs": kw})',
-    '                return _orig(self, state, questions, **kw)',
+    '                if _depth[0] == 0:',
+    '                    _wlog({"call": "Router." + _m, "state": str(state), "state_chars": len(str(state)), "questions": questions, "kwargs": kw})',
+    '                _depth[0] += 1',
+    '                try:',
+    '                    return _orig(self, state, questions, **kw)',
+    '                finally:',
+    '                    _depth[0] -= 1',
     '            return _wrapped',
     '        setattr(_Router, _m, _mk(_orig, _m))',
     '    if hasattr(_Router, "preload"):',

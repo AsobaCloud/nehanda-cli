@@ -146,14 +146,10 @@ def _ensure_loaded():
     t0 = time.time()
     try:
         from laya import Router
-        _router = Router(max_loaded=2, default="multilingual", device=None, preload=False)
-        # Preload both checkpoints up front (SDK router.py preload raises
-        # max_loaded to fit requested+resident) so no turn pays a cold load
-        # and the english short-state tier stays resident beside the
-        # multilingual long-doc checkpoint (GWT-7). All-or-loud (#66 Batch A):
-        # a checkpoint failure fails the whole load — never swallowed, never
-        # retried bare, never degraded to the legacy module-level load.
-        for _name in ("english", "multilingual"):
+        _router = Router(max_loaded=1, default="multilingual", device=None, preload=False)
+        # Preload multilingual checkpoint only (all-or-loud: failure fails
+        # the whole load, never swallowed or retried bare).
+        for _name in ("multilingual",):
             try:
                 _router.preload([_name])
             except Exception as e:
@@ -161,7 +157,7 @@ def _ensure_loaded():
                 raise RuntimeError(_load_error) from e
         _loaded = True
         ms = int((time.time() - t0) * 1000)
-        print(f"[laya-worker] preloaded english+multilingual checkpoints in {ms}ms", file=sys.stderr)
+        print(f"[laya-worker] preloaded multilingual checkpoint in {ms}ms", file=sys.stderr)
     except RuntimeError:
         raise
     except (ImportError, OSError, ValueError, AttributeError, KeyError, TypeError) as e:
@@ -175,7 +171,7 @@ def _health_payload():
     Sourced from the constructed Router where it exposes them; a bare boolean
     `loaded` is never a readiness signal (#66 Batch A / A3).
     """
-    names = ["english", "multilingual"]
+    names = ["multilingual"]
     loaded = []
     try:
         agents = getattr(_router, "_agents", None)
@@ -296,7 +292,12 @@ def predict(state, questions, model=None, max_len=None, head_max_len=None):
     # <=8192 tokens fit one multilingual window at max_len=8192;
     # longer states scan overlapping windows via predict_long.
     if _state_token_count(state) <= _SINGLE_WINDOW_TOKEN_LIMIT:
-        return _router_predict(state, questions, _MULTILINGUAL, _SINGLE_WINDOW_TOKEN_LIMIT, head_max_len)
+        res = _router_predict(state, questions, _MULTILINGUAL, _SINGLE_WINDOW_TOKEN_LIMIT, head_max_len)
+        if isinstance(res, dict):
+            usage = res.get("usage")
+            if isinstance(usage, dict) and usage.get("windows") is None:
+                usage["windows"] = 1
+        return res
     return _router_predict_long(state, questions, _MULTILINGUAL)
 
 

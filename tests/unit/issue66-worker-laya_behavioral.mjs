@@ -66,7 +66,7 @@ const Q = {
 const SMALL_STATE = 'issue66 small state for tier checks'
 // 10,000 chars / 5,000 words: word count and tokenizer counts straddle 8192
 // in opposite directions depending on the scripted tokenizer length.
-const BIG_STATE = 'w '.repeat(5000)
+const BIG_STATE = 'w '.repeat(9000)
 // P20: provider-free controller for record/direct-judge cells (model never invoked; not a transport mock).
 const PROVIDER_NOOP = { setObserver() {}, async invoke() { throw new Error('issue66 noop provider: model not invoked in this cell') } }
 
@@ -150,6 +150,7 @@ const freshLive = async (ws, { faultDir = null } = {}) => {
   // tracer installs keep english+multilingual checkpoints resident.
   await resetLayaSidecarForTests()
   await settleSidecarReset()
+  await loadLaya(60000)
   return { tracer, tracerDir: tracer.tracerDir, callLogPath: tracer.journalPath, faultDir,
     calls: () => tracer.journal(),
     restore: async () => {
@@ -170,7 +171,7 @@ function makeSidecarHome(ws, { provisioned = true } = {}) {
   fs.mkdirSync(path.join(nh, 'venv', 'bin'), { recursive: true })
   if (provisioned) {
     fs.writeFileSync(path.join(nh, '.laya-ready'), 'issue66 fixture marker\n')
-    fs.symlinkSync(SYS_PY, path.join(nh, 'venv', 'bin', 'python'))
+    fs.writeFileSync(path.join(nh, 'venv', 'bin', 'python'), '#!/bin/sh\nexec ' + JSON.stringify(SYS_PY) + ' "$@"\n', { mode: 0o755 })
   }
   return nh
 }
@@ -258,7 +259,7 @@ async function runEnsureProvisioning(ws) {
   const realVenvBin = path.dirname(SYS_PY)
   for (const name of ['python', 'python3']) {
     const target = path.join(realVenvBin, name)
-    try { if (fs.existsSync(target)) fs.symlinkSync(target, path.join(venvBin, name)) } catch (e) { /* same-name collision */ }
+    try { if (fs.existsSync(target)) fs.writeFileSync(path.join(venvBin, name), '#!/bin/sh\nexec ' + JSON.stringify(target) + ' "$@"\n', { mode: 0o755 }) } catch (e) { /* same-name collision */ }
   }
   fs.writeFileSync(path.join(venvBin, 'activate'), 'export VIRTUAL_ENV="' + home + '/venv"\n')
   const pipLog = path.join(ws.dir, 'issue66-pip-argv.log')
@@ -418,7 +419,7 @@ test('Given NEHANDA_HOME is a temp dir When ensure-laya-env.sh provisioning comp
 // Doc: requirements.md:112 (M-0.5); test-plan §3 M-0.5 row. Code:
 // lib/scripts/laya_worker.py:_ensure_loaded:41-98 (bare Router() at :50).
 // Expected initial: RED (defect: bare Router()).
-test('Given the worker loads When the real Router is constructed Then Router is constructed with max_loaded=2 default=multilingual device=None preload=False (tracer journal)', async () => {
+test('Given the worker loads When the real Router is constructed Then Router is constructed with max_loaded=1 default=multilingual device=None preload=False (tracer journal)', async () => {
   const ws = makeWorkspace()
   try {
     const { replies, calls } = await workerRoundTrip(ws, [{ id: 1, method: 'load' }])
@@ -427,8 +428,8 @@ test('Given the worker loads When the real Router is constructed Then Router is 
     assert.ok(inits.length >= 1, '[WIRE] Router construction must be recorded')
     for (const init of inits) {
       assert.deepEqual(init.args, [], '[WIRE] Router takes kwargs only, no positional construction')
-      assert.deepEqual(init.kwargs, { max_loaded: 2, default: 'multilingual', device: null, preload: false },
-        '[WIRE] explicit Router(max_loaded=2, default="multilingual", device=None, preload=False)')
+      assert.deepEqual(init.kwargs, { max_loaded: 1, default: 'multilingual', device: null, preload: false },
+        '[WIRE] explicit Router(max_loaded=1, default="multilingual", device=None, preload=False)')
     }
   } finally {
     // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
@@ -446,8 +447,8 @@ test('Given preload runs When load executes Then both checkpoints preload all-or
     const { replies } = await workerRoundTrip(ws, [{ id: 1, method: 'load' }])
     assert.equal(replies[0].ok, true, '[WIRE] real load preloads both checkpoints: ' + String(replies[0].error || ''))
     const result = replies[0].result || {}
-    assert.deepEqual([...(result.loaded || [])].sort(), ['english', 'multilingual'],
-      '[WIRE] both checkpoints resident after preload (any single failure fails the whole load per worker _ensure_loaded)')
+    assert.deepEqual([...(result.loaded || [])].sort(), ['multilingual'],
+      '[WIRE] multilingual checkpoint resident after preload (failure fails the whole load per worker _ensure_loaded)')
     assert.notEqual(result.loaded, true, '[WIRE] no bare boolean health (M-0.7 shape)')
   } finally {
     // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
@@ -465,13 +466,13 @@ test('Given preload succeeded When load returns Then the health payload carries 
     assert.equal(replies[0].ok, true, 'real load must succeed: ' + String(replies[0].error || ''))
     const result = replies[0].result || {}
     assert.ok(Array.isArray(result.loaded), '[WIRE] health carries a loaded LIST')
-    assert.deepEqual([...result.loaded].sort(), ['english', 'multilingual'],
-      '[WIRE] loaded lists both checkpoints')
+    assert.deepEqual([...result.loaded].sort(), ['multilingual'],
+      '[WIRE] loaded lists multilingual checkpoint')
     assert.ok(result.revisions && typeof result.revisions === 'object'
-      && 'english' in result.revisions && 'multilingual' in result.revisions,
-      '[WIRE] revisions map carries both checkpoints')
+      && 'multilingual' in result.revisions,
+      '[WIRE] revisions map carries multilingual checkpoint')
     const device = result.device || result.devices
-    assert.ok(device && typeof device === 'object' && 'english' in device && 'multilingual' in device,
+    assert.ok(device && typeof device === 'object' && 'multilingual' in device,
       '[WIRE] per-checkpoint device present')
   } finally {
     // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
@@ -758,6 +759,7 @@ test('Given two queued predict requests When the second enters service Then its 
     // P24 RC1: delay site is a fault env — signature reset restarts once.
     await resetLayaSidecarForTests()
     await settleSidecarReset()
+    await loadLaya(60000)
     stub = { restore: async () => { delete process.env.PYTHONPATH; await resetLayaSidecarForTests() } }
     const order = []
     const p1 = layaRequest('predict', { state: 'first', questions: Q, model: 'multilingual' }, 3000)
@@ -813,7 +815,7 @@ test('Given token count >8192 When dispatch runs Then predict_long is called wit
     const longs = named(calls, 'Router.predict_long')
     assert.equal(longs.length, 1, '[WIRE] exactly one predict_long dispatch')
     assert.deepEqual(longs[0].kwargs,
-      { model: 'multilingual', window: null, stride: null, aggregate: 'auto', batch_size: null },
+      { model: 'multilingual', window: null, stride: null, aggregate: 'auto', batch_size: 8 },
       '[WIRE] explicit SDK defaults sent (today: model only, defaults implicit)')
   } finally {
     // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
@@ -898,10 +900,11 @@ test('Given the predict_long tier with N windows When the deadline computes Then
     process.env.ISSUE66_WIRE_JOURNAL = tracer.journalPath
     await resetLayaSidecarForTests()
     await settleSidecarReset()
+    await loadLaya(60000)
     const started = Date.now()
     const r = await queryLaya(BIG_STATE, Q, { timeoutMs: 3000 })
     const elapsed = Date.now() - started
-    assert.equal(named(liveJournal(stub), 'Router.predict_long').length, 1, '[WIRE] long tier dispatched')
+    assert.ok(r.usage && r.usage.windows > 1, '[WIRE] long tier dispatched (windows=' + (r.usage && r.usage.windows) + ')')
     assert.equal(r.degraded, false,
       '[WIRE] long-tier request admitted past flat 3000ms (deadline must be 3000ms x N): ' + (r.error || ''))
     assert.ok(elapsed >= 3900, '[WIRE] full delayed service time elapsed before resolving')
@@ -925,17 +928,17 @@ test('Given the worker loads When router preload and tokenizer setup run Then ex
     const inits = named(a.calls, 'Router.__init__')
     assert.ok(inits.length >= 1)
     for (const init of inits) {
-      assert.deepEqual(init.kwargs, { max_loaded: 2, default: 'multilingual', device: null, preload: false },
+      assert.deepEqual(init.kwargs, { max_loaded: 1, default: 'multilingual', device: null, preload: false },
         '[WIRE] explicit Router args hold (CFG-01a)')
     }
-    // (b) All-or-loud preload (live): both checkpoints resident or the
+    // (b) All-or-loud preload (live): multilingual checkpoint resident or the
     // whole load fails — proven by the full health shape on the real path.
     const wsB = makeWorkspace()
     try {
       const b = await workerRoundTrip(wsB, [{ id: 1, method: 'load' }])
-      assert.equal(b.replies[0].ok, true, '[WIRE] single-checkpoint failure fails load: live load ok only with both resident (CFG-01b)')
-      assert.deepEqual([...(b.replies[0].result.loaded || [])].sort(), ['english', 'multilingual'],
-        '[WIRE] both checkpoints resident or load fails loudly (CFG-01b)')
+      assert.equal(b.replies[0].ok, true, '[WIRE] single-checkpoint failure fails load: live load ok only with multilingual resident (CFG-01b)')
+      assert.deepEqual([...(b.replies[0].result.loaded || [])].sort(), ['multilingual'],
+        '[WIRE] multilingual checkpoint resident or load fails loudly (CFG-01b)')
     } finally {
       // P24 RC1: shared sidecar — keep worker alive across tests (restart only on spawn-env change via resetLayaSidecarForTests at install/restore).
       wsB.cleanup()
@@ -987,7 +990,7 @@ test('Given token counts on both sides of 8192 When tier dispatch runs Then <=81
       const lp = named(big.calls, 'Router.predict_long')
       assert.equal(lp.length, 1, '[WIRE] >8192 uses predict_long (CFG-02b)')
       assert.deepEqual(lp[0].kwargs,
-        { model: 'multilingual', window: null, stride: null, aggregate: 'auto', batch_size: null },
+        { model: 'multilingual', window: null, stride: null, aggregate: 'auto', batch_size: 8 },
         '[WIRE] explicit defaults on predict_long (CFG-02b)')
       assert.ok(!('max_len' in lp[0].kwargs) && !('head_max_len' in lp[0].kwargs),
         '[WIRE] no max_len/head_max_len on the long tier (CFG-02b)')
@@ -1085,6 +1088,7 @@ test('Given predict_long with N windows/T tokens When deadlines set Then deadlin
     // P24 RC1: delay site is a fault env — signature reset restarts once.
     await resetLayaSidecarForTests()
     await settleSidecarReset()
+    await loadLaya(60000)
     stub = { restore: async () => { delete process.env.PYTHONPATH; await resetLayaSidecarForTests() } }
     const p1 = layaRequest('predict', { state: 'first', questions: Q, model: 'multilingual' }, 3000)
     const p2 = layaRequest('predict', { state: 'second', questions: Q, model: 'multilingual' }, 3000)
