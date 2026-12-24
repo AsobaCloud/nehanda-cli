@@ -83,7 +83,8 @@ Nehanda is fully model-agnostic. Bring your own keys for cloud providers or conn
 **Quick configuration shortcuts:**
 * `/key openrouter sk-or-v1-...` — save provider API key and immediately discover models.
 * `/key zhipu sk-zai-...` — configure ZhipuAI (GLM) backend.
-* `/config` — view current provider, active model, endpoint latency, and masked key status.
+* `/config` — view current provider, active model, endpoint, masked key status, and the active System-1 engine with its KEV endpoint and timeouts.
+* `/config system1 <laya|kev-0.8b>` — switch the System-1 engine between the bundled Laya sidecar and a local KEV 0.8B server (`/config system1 kevUrl <URL>`, `timeoutMs <ms>`, `coldTimeoutMs <ms>` adjust the KEV endpoint and timeouts) — see [System-1 Engine](#system-1-engine-laya-default-or-kev-08b-optional).
 * Local models (Ollama, LM Studio): select local provider in `/model`, accept default host (`http://localhost:11434`), and select from your downloaded models.
 
 ---
@@ -120,6 +121,61 @@ Here is how you complete a full governed cycle in 5 minutes:
 
 7. **Pass safety checkers & finalize (`safety → confirm_fix → done`)**:
    Automated safety checkers (JavaScript syntax/duplicates, Shell script hazards, Python bandit/lint) run alongside production branch coverage checks ($\ge 70\%$). Once confirmed, Nehanda creates a clean Git commit referencing the issue (`fix: description (#issue)`).
+
+---
+
+## System-1 Engine: Laya (default) or KEV 0.8B (optional)
+
+Nehanda's fast decision path — the **System-1 engine** — runs through either the bundled **Laya** sidecar (default, ~808 MB checkpoint provisioned at install) or a local **KEV 0.8B** model served by a separate KEV server. Both engines plug into the same query path: the Laya core (`lib/laya.mjs`, `lib/laya_sidecar.mjs`) is never modified — the engine is swapped exclusively through the predict-override seam in `lib/laya.mjs`.
+
+**Configuration.** The active engine lives in a `system1` block in your settings (persisted in the `settings_snapshot` table). Defaults:
+
+```json
+{
+  "system1": {
+    "engine": "laya",
+    "kevUrl": "http://127.0.0.1:8008/v1/systemone",
+    "timeoutMs": 3000,
+    "coldTimeoutMs": 90000
+  }
+}
+```
+
+Invalid values fail loudly — `effectiveSystem1` throws a typed error (unknown `engine`, non-absolute or non-http(s) `kevUrl`, non-positive-integer timeouts) and never silently falls back to defaults. A broken persisted block refuses startup with a `[config] ...` message and a non-zero exit.
+
+**Running the KEV engine.** KEV 0.8B runs as a standalone server you start yourself:
+
+```bash
+python -m kev.serve --run jaredpalmer/kev-0.8b --port 8008
+```
+
+All engine traffic is a single `POST` to the `kevUrl` endpoint (default `http://127.0.0.1:8008/v1/systemone`). Responses are strictly validated — malformed responses, HTTP errors, and timeouts surface as typed errors (`KevTimeoutError`, `KevHttpError`, `KevMalformedError`) on the query that failed. Note: the server refuses states over 65,536 tokens (`422`).
+
+**Switching from the REPL:**
+
+```text
+❯ /config system1 kev-0.8b     # switch to KEV — a live probe runs FIRST
+❯ /config system1 laya         # switch back to the bundled Laya sidecar
+❯ /config system1 kevUrl http://127.0.0.1:8008/v1/systemone
+❯ /config system1 timeoutMs 3000
+❯ /config system1 coldTimeoutMs 90000
+❯ /config                      # shows the active engine, endpoint, and timeouts
+```
+
+`/config` now displays:
+
+```text
+  System-1 engine:   kev-0.8b
+  KEV endpoint:      http://127.0.0.1:8008/v1/systemone
+  KEV timeouts:      3000 ms steady / 90000 ms cold
+```
+
+**How switching works:**
+
+* **Probe before persist (KEV target).** Any change targeting `kev-0.8b` — an engine change *or* a `kevUrl`/`timeoutMs`/`coldTimeoutMs` change — first runs a live probe (a minimal `POST /v1/systemone`, budgeted by `coldTimeoutMs`; a `GET /health` is not used because `kev.serve` returns `404` for it). On success the change is persisted and the KEV adapter is registered: `System-1 engine: "kev-0.8b" (probe 132 ms) — active.` On failure **nothing is persisted** and the previous engine keeps running; the REPL prints the exact probe error plus the launch command for the port in your `kevUrl` (`System-1 switch failed — "laya" remains active.`).
+* **Laya persists immediately.** `/config system1 laya` persists right away — the sidecar is a machine-local process, never probed over the network — and clears the override, so the next System-1 call goes back to the sidecar.
+* **Two timeout budgets.** `timeoutMs` (default `3000`) is the steady-state per-call budget. `coldTimeoutMs` (default `90000`) is a one-shot budget consumed by the *first* call after startup or an engine switch, sized to cover a cold model's long-state prefill (worst case measured at ≈ 68 s in the #74 A/B evaluation); every subsequent call uses `timeoutMs`.
+* **Startup applies the persisted engine without probing.** A configured-but-down KEV server never blocks the UI from launching — the first real System-1 query degrades visibly instead (warning + heuristic fallback), and you can then start the server or switch back with `/config system1 laya`.
 
 ---
 

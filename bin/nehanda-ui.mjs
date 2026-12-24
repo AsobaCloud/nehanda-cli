@@ -44,6 +44,8 @@ import {
 import { openStore, withTransaction } from '../lib/store.mjs'
 import { ensureLayaReady } from '../lib/laya_sidecar.mjs'
 import { createRepoMap } from '../lib/repoMap.mjs'
+import { getEffectiveSettings, effectiveSystem1, bootstrapSettings } from '../lib/settings.mjs'
+import { applySystem1Engine, initSystem1Engine } from '../lib/system1.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT  = path.resolve(__dirname, '..')
@@ -751,6 +753,54 @@ async function runUiConfigureWizard(bridge, opts = {}) {
   }
 }
 
+// /config system1 <laya|kev-0.8b|kevUrl|timeoutMs|coldTimeoutMs> [value] — issue #75.
+// Delegates to lib/system1.mjs applySystem1Engine: a "kev-0.8b" target runs a
+// live probeKevServer BEFORE persisting (no switch on a dead server; previous
+// engine stays active on failure); "laya" persists immediately and clears the
+// predict override (AC-03/AC-04/AC-06).
+async function handleSystem1Config(parts, bridge) {
+  const say = (t) => bridge.addMessage({ role: 'system', text: '  ' + t })
+  const USAGE = [
+    'Usage:',
+    '  /config system1 <laya|kev-0.8b>   — switch System-1 engine',
+    '  /config system1 kevUrl <URL>      — set KEV endpoint',
+    '  /config system1 timeoutMs <ms>    — set steady-state timeout',
+    '  /config system1 coldTimeoutMs <ms> — set first-call (cold) timeout',
+  ].join('\n')
+  const arg = parts[2]
+  let patch
+  if (arg === 'laya' || arg === 'kev-0.8b') {
+    patch = { engine: arg }
+  } else if (arg === 'kevUrl') {
+    const value = parts.slice(3).join(' ').trim()
+    if (!value) { say(USAGE); return }
+    patch = { kevUrl: value }
+  } else if (arg === 'timeoutMs' || arg === 'coldTimeoutMs') {
+    const n = Number(parts[3])
+    if (parts[3] === undefined || !Number.isInteger(n) || n <= 0) {
+      say(`Invalid ${arg}: ${parts[3] === undefined ? '(missing)' : parts[3]} — expected a positive integer (ms).`)
+      say(USAGE)
+      return
+    }
+    patch = { [arg]: n }
+  } else {
+    say(USAGE)
+    return
+  }
+  let result
+  try {
+    result = await applySystem1Engine(sessionDb, patch, { print: say })
+  } catch (err) {
+    // Validation failure (bad engine / URL / timeout) — rejected before persist.
+    say(`System-1 config rejected: ${err.message}`)
+    say(USAGE)
+    return
+  }
+  if (!result.ok) {
+    bridge.addMessage({ role: 'error', text: `  System-1 switch failed — "${result.engine}" remains active.` })
+  }
+}
+
 // ── Command handler ───────────────────────────────────────────
 async function handleCommand(cmd, bridge) {
   const [name] = cmd.split(/\s+/)
@@ -764,11 +814,17 @@ async function handleCommand(cmd, bridge) {
     return
   }
   if (name === '/config') {
+    // /config system1 <laya|kev-0.8b|kevUrl|timeoutMs|coldTimeoutMs> [value]
+    const cfgParts = cmd.trim().split(/\s+/)
+    if (cfgParts[1] === 'system1') { await handleSystem1Config(cfgParts, bridge); return }
+
     const data = readAgents()
     const ag   = data.agents?.find(a => a.name === data.default_agent) || data.agents?.[0]
     const mc   = runtimeSettings?.model_config
     const compatKeySet = !!resolveOpenAiCompatKey()
     const zhipuKeySet  = !!resolveZhipuApiKey()
+    let s1, s1Err
+    try { s1 = effectiveSystem1(getEffectiveSettings(sessionDb)) } catch (err) { s1Err = err.message }
     bridge.addMessage({ role: 'system', text: [
       '', `  Provider:          ${chalk.hex(BRAND.accent)(mc?.provider || '—')}`,
       `  Model:             ${chalk.hex(BRAND.accent)(ag?.model || mc?.custom_model_name || '—')}`,
@@ -776,6 +832,13 @@ async function handleCommand(cmd, bridge) {
       `  Nehanda key:       ${readApiKey() ? chalk.green('set') : chalk.hex(BRAND.red)('not set')}`,
       `  OpenAI-compat key: ${compatKeySet ? chalk.green('set') : chalk.red('not set')}`,
       `  Zhipu key:         ${zhipuKeySet  ? chalk.green('set') : chalk.red('not set')}`,
+      s1
+        ? `  System-1 engine:   ${chalk.hex(BRAND.accent)(s1.engine)}`
+        : `  System-1 engine:   ${chalk.hex(BRAND.red)('invalid — ' + s1Err)}`,
+      ...(s1 ? [
+        `  KEV endpoint:      ${s1.kevUrl}`,
+        `  KEV timeouts:      ${s1.timeoutMs} ms steady / ${s1.coldTimeoutMs} ms cold`,
+      ] : []),
       `  ${chalk.dim('Use /model to configure provider, key, host, and model in one flow.')}`, '',
     ].join('\n') })
     return
@@ -1048,6 +1111,23 @@ const runtimeSettings = {
   mcp_servers: {},
 }
 applyMcpConfig(runtimeSettings, process.cwd())
+
+// ── Settings bootstrap + System-1 engine (issue #75, T16) ─────────
+// Merge file/db settings exactly once at startup (File > Db > Defaults,
+// lib/settings.mjs bootstrapSettings), then (re)apply the persisted
+// System-1 engine: "laya" clears the predict override (default sidecar
+// path — AC-02 half 2); "kev-0.8b" registers the KEV adapter (no probe
+// at startup: a configured-but-down KEV server must not block UI launch;
+// per-call queries fail visibly instead). Invalid config fails loudly —
+// non-zero exit, matching the AC-01 startup semantics.
+let effectiveSettings
+try {
+  effectiveSettings = bootstrapSettings(sessionDb, process.cwd())
+} catch (err) {
+  process.stderr.write(`[config] ${err.message}\n`)
+  process.exit(1)
+}
+initSystem1Engine(effectiveSettings)
 
 bridge.onSubmit = async (text) => {
   const v2Mode = process.env.NEHANDA_V2 === '1'
