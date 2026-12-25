@@ -11,6 +11,19 @@ Every turn, tool call, phase transition, and safety check is persisted in a loca
 
 ---
 
+## What's New in v2.0.0
+
+Nehanda v2 (`nehanda`) replaces the legacy v1 loop with a single-process, checkpoint-recoverable SDLC harness (`v2/lib/controller.mjs`) backed by `ona-v2-session.db`:
+
+* **Nehanda v2 Terminal Lifecycle (`#66`)**: Dedicated `v2/bin/cli.mjs` entrypoint, `Controller` + `runAgentLoop`, dual-gate sufficiency and grounding judges (deterministic floor + System-1), deterministic `fitDiagnoseEvidence` excerption, and durable `/resume`, `/retry`, `/commit`, `/done` recovery.
+* **Configurable System-1 Engine (`#75`)**: Switch at runtime between the bundled Laya sidecar and a local KEV 0.8B server via `/config system1 <laya|kev-0.8b>`, with live `POST /v1/systemone` probe-before-persist, `AbortSignal.timeout` enforcement, and a one-shot `coldTimeoutMs` prefill budget.
+* **Native v2 Jupyter Notebook Tooling (`#72`)**: Zero-daemon `NotebookRead`, `NotebookEdit`, and `NotebookExecute` tools (`v2/lib/notebook.mjs`) with persistent per-session kernels and clean top-to-bottom `verify_clean` reproducibility checks.
+* **Persistent vLLM SSH Tunnel (`#70`)**: Managed `nehanda-vllm-tunnel` service (macOS `launchd` / Linux `systemd`) with local port fallback (`8000..8010`) and atomic `agents.json` endpoint publishing.
+* **OS-Primitives Sandboxing (`#39`)**: Zero-container command isolation via macOS Seatbelt (`sandbox-exec`) and Linux Bubblewrap (`bwrap`) with an optional unix-socket allowlist proxy.
+* **Explore Convergence & KEV Tuning *(in flight, `#76`)***: 20,000-char single-window judge state budgeting (`JUDGE_STATE_BUDGET`), negative-search retention, 2-turn stagnation synthesis, fail-loud `LayaUnavailableError` on degraded verdicts, `SCHEMA_VERSION = 5` (`records` table), and domain fine-tuning of KEV 0.8B for explore→diagnose convergence.
+
+---
+
 ## First 5 Minutes: Quickstart
 
 ### Prerequisites

@@ -1,12 +1,29 @@
 import { fitExploreMessages } from './context.mjs'
 
+// Novelty key for the stagnation detector. A Read of an already-inspected
+// file at the same offset (any limit) is the same evidence, not new: the
+// model re-reading a file head with a varying limit (or the macOS
+// /var <-> /private/var alias) must not reset the no-progress sequence.
+// A new offset (genuinely new range) or any new Grep/Glob search still
+// counts as novel.
+function normalizeEvidencePath(p) {
+  if (typeof p !== 'string') return String(p || '')
+  return p.startsWith('/private/') ? p.slice('/private'.length) : p
+}
+function noveltyKey(name, args) {
+  if (name === 'Read') {
+    return 'Read:' + normalizeEvidencePath(args.file_path) + '#' + (args.offset || 0)
+  }
+  return name + ':' + JSON.stringify(args)
+}
+
 export async function runAgentLoop(options) {
   const task = options.task
   const permittedTools = options.permittedTools
   const provider = options.provider
   const initialMessages = options.initialMessages
-  const maxIterations = options.maxIterations ?? Infinity
-  const locations = options.cwd ? '\nWorking directory: ' + options.cwd + '\nProject root: ' + (options.projectRoot || options.cwd) + '\nStart with AGENTS.md and docs/MAP.md at the project root. Follow relevant references for the task.\n' : ''
+  const maxIterations = options.maxIterations ?? 40
+  const locations = options.cwd ? '\nWorking directory: ' + options.cwd + '\nProject root: ' + (options.projectRoot || options.cwd) + '\nStart with docs/MAP.md at the project root. Follow relevant references for the task.\n' : ''
   const messages = initialMessages
     ? [...initialMessages]
     : [{ role: 'system', content: (options.instructions ? options.instructions + '\n\n' : '') + locations + 'Explore the workspace for evidence relevant to the user’s task. Read project instructions and navigation documentation, then follow source references and inspect relevant files. Search the wider project when the task requires context beyond the current directory. Report which questions the evidence answers and which remain unresolved. Use the available tools and their actual results. Do not claim a source was inspected unless a tool returned it.' }, { role: 'user', content: task }]
@@ -25,6 +42,8 @@ export async function runAgentLoop(options) {
   let agentObservations = options.hasPriorObservations ? 1 : 0
   let emptyExplorationAttempts = 0
   let consecutiveErrorTurns = 0
+  let stagnationTurns = 0
+  const seenCalls = new Set()
   let lastErrorContent = null
   let disallowedToolStreak = 0
   for (let i = 0; i < maxIterations; i++) {
@@ -48,6 +67,7 @@ export async function runAgentLoop(options) {
     }
     messages.push({ role: 'assistant', content: result.content || null, tool_calls: result.toolCalls.map(tc => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments } })) })
     let turnSuccesses = 0
+    let novelSuccesses = 0
     for (const tc of result.toolCalls) {
       const tool = permittedTools.find((t) => t.name === tc.name)
       if (!tool) {
@@ -97,8 +117,14 @@ export async function runAgentLoop(options) {
       observations.push(observation)
       agentObservations++
       if (options.onObservation) await options.onObservation(observation)
+      const callKey = noveltyKey(tc.name, args)
+      const isNovel = !seenCalls.has(callKey) && !(res && res.exploreCached)
+      seenCalls.add(callKey)
       if (res && res.is_error) lastErrorContent = String(res.content)
-      else turnSuccesses++
+      else {
+        turnSuccesses++
+        if (isNovel) novelSuccesses++
+      }
       messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(res) })
       if (options.shouldStop && options.shouldStop()) return { response: result, observations }
     }
@@ -117,6 +143,26 @@ export async function runAgentLoop(options) {
       }
     } else {
       consecutiveErrorTurns = 0
+    }
+    if (novelSuccesses === 0) {
+      stagnationTurns++
+      if (stagnationTurns === 1) {
+        messages.push({ role: 'user', content: 'All tool calls in this turn repeated already-inspected paths or searches with no new evidence. Do not repeat them; conclude exploration with what you established (including negative search results) and what remains unresolved.' })
+      }
+      // Two consecutive turns without new evidence end the round with a
+      // forced summary: the sufficiency judge (Controller.explore) decides
+      // whether the collected set is enough, so a model that keeps
+      // re-inspecting the same sources must not consume the whole
+      // iteration budget before the judge ever runs.
+      if (stagnationTurns >= 2) {
+        messages.push({ role: 'user', content: 'Exploration budget reached with no new evidence. In under 250 words, concisely summarize: (1) established facts and key paths (do not list every file), (2) negative search results, and (3) unresolved questions.' })
+        const reqMsgs = options.inputByteBudget ? fitExploreMessages(messages, options.inputByteBudget) : messages
+        const synth = await provider.invoke({ messages: reqMsgs, tools: [], temperature: options.temperature })
+        if (synth.error) throw new Error(synth.error)
+        return { response: synth, observations }
+      }
+    } else {
+      stagnationTurns = 0
     }
   }
   throw new Error('maxIterations exceeded')

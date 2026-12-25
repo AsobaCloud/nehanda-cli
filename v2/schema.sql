@@ -217,3 +217,13 @@ CREATE TABLE IF NOT EXISTS test_executions (
   evidence_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_test_executions_conversation ON test_executions(conversation_id, finished_at);
+
+-- #66: workflow records for the explore-convergence contract (type/phase in rowid order).
+CREATE TABLE IF NOT EXISTS records (
+  id INTEGER PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  phase TEXT,
+  detail TEXT,
+  created_at TEXT
+);

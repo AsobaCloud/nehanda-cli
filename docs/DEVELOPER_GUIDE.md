@@ -129,7 +129,8 @@ to detect that silent fallback.
 | Provisioning | `lib/scripts/ensure-laya-env.sh`, `scripts/postinstall.mjs` | venv + marker creation |
 | Write path | `lib/jev_write.mjs` | `THETA_REL` 18, `discoverCandidates` 24, `extractEntities` 91, `ingestObservation` 104, `transcriptTailText` 228 |
 | Read path | `lib/jev_read.mjs` | constants 9–17, `rrfAnchors` 22, `retrieveEvidence` 87 |
-| Persistence | `lib/store.mjs` | `SCHEMA_VERSION` 10, `migrateStore` 37, `openStore` 124, `upsertLayaJevState` 172, `upsertMemoryNode` 212, `upsertMemoryEdge` 283, `upsertPinnedContext` 324 |
+| Persistence | `lib/store.mjs` | `SCHEMA_VERSION` 5, `migrateStore` 37, `openStore` 151, `upsertLayaJevState` 193, `upsertMemoryNode` 233, `upsertMemoryEdge` 304, `upsertPinnedContext` 345 |
+| System-1 engine switch (#75) | `lib/system1.mjs`, `lib/kev.mjs`, `lib/settings.mjs` | `applySystem1Engine`, `initSystem1Engine`, `createKevPredict`, `probeKevServer`, `effectiveSystem1` |
 | Prompt assembly | `lib/compact.mjs` | `formatCanonicalHeader` 121, `formatEvidenceBlock` 137, `compactWithJev` 243, `buildJevSystem2Messages` 314, `scoreTranscriptEntries` 398 |
 | Schema | `schema.sql` | `memories`, `memories_fts`, `memory_edges`, `laya_jev_state`, `pinned_context` |
 

@@ -494,9 +494,42 @@ export function fitExploreMessages(messages, inputByteBudget) {
   const pinned = history.filter(isFeedback)
   const tail = history.filter(message => !isSeed(message) && !isFeedback(message))
   const latestToolCall = tail.findLast(message => message.role === 'assistant' && message.tool_calls)
-  const notice = {
-    role: 'user',
-    content: 'Earlier tool results are stored in Jev-Mem. Some prior messages were removed from the active context to fit the model window. Re-read relevant sources if needed.',
+  const evictedCalls = new Map()
+  const recordEvictedTurn = (assistantMsg, toolMsgs) => {
+    const byId = new Map()
+    for (const tm of toolMsgs) {
+      if (tm && tm.tool_call_id) byId.set(tm.tool_call_id, tm.content)
+    }
+    for (const tc of assistantMsg.tool_calls || []) {
+      const fn = tc && tc.function ? tc.function : {}
+      const name = fn.name || tc.name || 'tool'
+      const rawArgs = fn.arguments || '{}'
+      let label = name + '(' + rawArgs.slice(0, 120) + ')'
+      try {
+        const parsed = JSON.parse(rawArgs)
+        if (name === 'Read' && parsed.file_path) label = 'Read(' + parsed.file_path + ')'
+        else if (name === 'Glob' && parsed.pattern) label = 'Glob(' + parsed.pattern + ')'
+        else if (name === 'Grep' && parsed.pattern) label = 'Grep(' + parsed.pattern + ')'
+      } catch {}
+      const rawRes = String(byId.get(tc.id) || '')
+      let outcome = 'inspected'
+      if (rawRes.includes('(no matches)')) outcome = '0 matches'
+      else if (rawRes.includes('"is_error":true')) outcome = 'error'
+      evictedCalls.set(label, outcome)
+    }
+  }
+  const buildNotice = () => {
+    if (!evictedCalls.size) {
+      return {
+        role: 'user',
+        content: 'Earlier tool results are stored in Jev-Mem. Some prior messages were removed from the active context to fit the model window.',
+      }
+    }
+    const entries = [...evictedCalls.entries()].slice(-30).map(([k, v]) => k + ' -> ' + v)
+    return {
+      role: 'user',
+      content: 'Earlier tool results are stored in Jev-Mem and removed from the active window to fit context. Already-executed calls (do NOT repeat unless you need a different pattern or offset; 0 matches is valid negative evidence): ' + entries.join('; '),
+    }
   }
   const bytesOf = (list) => Buffer.byteLength(JSON.stringify(list))
   // Excerpt the largest seed head+tail (halving it each pass, so this
@@ -521,6 +554,7 @@ export function fitExploreMessages(messages, inputByteBudget) {
     return true
   }
   for (;;) {
+    const notice = buildNotice()
     const candidate = [...prefix, notice, ...seeds, ...pinned, ...tail]
     if (bytesOf(candidate) <= inputByteBudget) return candidate
     if (latestToolCall && tail[0] === latestToolCall) {
@@ -539,7 +573,9 @@ export function fitExploreMessages(messages, inputByteBudget) {
     if (tail.length) {
       const first = tail.shift()
       if (first.role === 'assistant' && first.tool_calls) {
-        while (tail.length && tail[0].role === 'tool') tail.shift()
+        const toolMsgs = []
+        while (tail.length && tail[0].role === 'tool') toolMsgs.push(tail.shift())
+        recordEvictedTurn(first, toolMsgs)
       }
       continue
     }

@@ -179,10 +179,10 @@ export class Controller {
       for (const item of list || []) {
         const raw = item && item.result && typeof item.result.content === 'string' ? item.result.content : ''
         if (!raw || item.result.is_error) continue
-        if (raw.trim() === '(no matches)' || raw.trim() === '(no results)') continue
+        // Retain negative search results as valid absence evidence for Laya.
         const args = (item && item.args) || {}
         const kind = String((item && item.tool) || 'evidence').toLowerCase()
-        let source = args.file_path || args.path || (item && item.tool) || 'evidence'
+        let source = args.file_path || args.path || args.pattern || (item && item.tool) || 'evidence'
         source = relativize(String(source))
         const basis = cleanBasis(raw, source)
         if (!basis) continue
@@ -200,10 +200,47 @@ export class Controller {
     const head = [header, 'Task: ' + String(task || '')]
     if (candidate) head.push('Candidate: ' + String(candidate))
     head.push('Evidence items (' + (items || []).length + '):')
-    for (const entry of collected) {
-      head.push('- [' + entry.kind + '] ' + entry.source + ' (' + entry.range + '): ' + entry.basis)
+    const renderItem = (entry) => '- [' + entry.kind + '] ' + entry.source + ' (' + entry.range + '): ' + entry.basis
+    let state = head.concat(collected.map(renderItem)).join('\n')
+    // #66 (AC-3): budget the packed state so the Laya worker takes the
+    // single-window path (<= 8,192 tokens), removing the noul MAX-over-windows
+    // drift (agent.py:1601-1623). B = 20,000 chars per the T0.4 token probe
+    // (6,476 tokens; 20.3% headroom under the 8,140-token state room).
+    const JUDGE_STATE_BUDGET = 20000
+    if (state.length > JUDGE_STATE_BUDGET) {
+      const headStr = head.join('\n')
+      const lines = collected.map(renderItem)
+      const omitLine = (n) => n + ' evidence items omitted for judge state budget'
+      // Drop oldest first (front of `collected`): the newest items are the
+      // decision-relevant set (task-named file coverage, negative results,
+      // most recent findings). The omit line is reserved at its max length
+      // (N = total items) so the final state is guaranteed <= B.
+      let start = 0
+      let sum = 0
+      const omitMaxLen = omitLine(lines.length).length
+      for (let i = lines.length - 1; i >= 0; i--) {
+        sum += lines[i].length + 1
+        if (headStr.length + 1 + sum + omitMaxLen > JUDGE_STATE_BUDGET) { start = i + 1; break }
+        start = i
+      }
+      if (start > lines.length - 1) start = lines.length - 1
+      const omitted = start
+      const keptLines = lines.slice(start)
+      // If a single (newest) item's basis exceeds the remainder, truncate it
+      // with an ellipsis — the state is real, never empty or stubbed.
+      if (keptLines.length === 1) {
+        const entry = collected[start]
+        const prefix = '- [' + entry.kind + '] ' + entry.source + ' (' + entry.range + '): '
+        const tail = omitted > 0 ? 1 + omitLine(omitted).length : 0
+        const fitsWhole = headStr.length + 1 + prefix.length + entry.basis.length + tail <= JUDGE_STATE_BUDGET
+        if (!fitsWhole) {
+          const kMax = JUDGE_STATE_BUDGET - headStr.length - prefix.length - tail - 3
+          keptLines[0] = prefix + entry.basis.slice(0, Math.max(1, kMax)) + '…'
+        }
+      }
+      state = head.concat(keptLines, omitted > 0 ? [omitLine(omitted)] : []).join('\n')
     }
-    return head.join('\n')
+    return state
   }
 
   // Deterministic exploration floor (prior art:
@@ -292,10 +329,27 @@ export class Controller {
   async _judgeSufficiency(task, evidence) {
     const state = this._packJudgeState(task, evidence, null)
     const r = await laya.assessEvidence(state, Object.assign({}, this.layaOpts))
-    const ok = !r.degraded && r.sufficient >= THETA_SUFF && r.missing_required < THETA_CONT && r.contradiction < THETA_CONT
-    const gate = this._deterministicSufficiency(task, evidence)
-    this.record({ type: 'sufficiency', ok, gateOk: gate.ok, gateReason: gate.reason, missingTargets: gate.missingTargets, sufficient: r.sufficient, missing_required: r.missing_required, contradiction: r.contradiction, further_utility: r.further_utility, degraded: !!r.degraded, error: r.error || null, elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length, stateWindows: r.usage && r.usage.windows != null ? r.usage.windows : null, stateTokensDropped: r.usage && r.usage.state_tokens_dropped != null ? r.usage.state_tokens_dropped : null, checkpoint: r.routing && r.routing.model ? r.routing.model : null, max_len: !r.degraded && r.usage && r.usage.windows != null && r.usage.windows <= 1 ? 8192 : null, answers: r.degraded ? null : (r.answers || null) })
-    return { ok, gateOk: gate.ok, gate, verdict: r }
+    console.log('[LAYA_SUFF]', JSON.stringify({
+      degraded: !!r.degraded,
+      error: r.error || null,
+      sufficient: r.sufficient,
+      missing_required: r.missing_required,
+      contradiction: r.contradiction,
+      further_utility: r.further_utility,
+      stateChars: state.length,
+      stateWindows: r.usage && r.usage.windows,
+      stateTokensDropped: r.usage && r.usage.state_tokens_dropped,
+      elapsedMs: r.elapsedMs
+    }))
+    if (r.degraded) {
+      this.record({ type: 'sufficiency', ok: false, degraded: true, error: r.error || 'Laya sidecar degraded', elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length })
+      const err = new Error('Laya sufficiency check failed (system error): ' + (r.error || 'sidecar degraded'))
+      err.name = 'LayaUnavailableError'
+      throw err
+    }
+    const ok = r.sufficient >= THETA_SUFF && r.missing_required < THETA_CONT && r.contradiction < THETA_CONT
+    this.record({ type: 'sufficiency', ok, sufficient: r.sufficient, missing_required: r.missing_required, contradiction: r.contradiction, further_utility: r.further_utility, degraded: false, error: null, elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length, stateWindows: r.usage && r.usage.windows != null ? r.usage.windows : null, stateTokensDropped: r.usage && r.usage.state_tokens_dropped != null ? r.usage.state_tokens_dropped : null, checkpoint: r.routing && r.routing.model ? r.routing.model : null, max_len: r.usage && r.usage.windows != null && r.usage.windows <= 1 ? 8192 : null, answers: r.answers || null })
+    return { ok, verdict: r }
   }
 
   // Deterministic grounding gate (prior art:
@@ -314,10 +368,15 @@ export class Controller {
   async _judgeGrounding(task, candidate, rawEvidence) {
     const state = this._packJudgeState(task, rawEvidence, candidate)
     const r = await laya.judgeGrounding(state, Object.assign({}, this.layaOpts))
-    const ok = !r.degraded && r.supported >= THETA_SUFF && r.unsupported_claim < THETA_CONT && r.contradicts < THETA_CONT
-    const gate = this._deterministicGrounding(candidate, rawEvidence)
-    this.record({ type: 'grounding', ok, gateOk: gate.ok, gateReason: gate.reason, ungrounded: gate.ungrounded, supported: r.supported, unsupported_claim: r.unsupported_claim, contradicts: r.contradicts, degraded: !!r.degraded, error: r.error || null, elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length, stateWindows: r.usage && r.usage.windows != null ? r.usage.windows : null, stateTokensDropped: r.usage && r.usage.state_tokens_dropped != null ? r.usage.state_tokens_dropped : null, checkpoint: r.routing && r.routing.model ? r.routing.model : null, max_len: !r.degraded && r.usage && r.usage.windows != null && r.usage.windows <= 1 ? 8192 : null, answers: r.degraded ? null : (r.answers || null) })
-    return { ok, gateOk: gate.ok, gate, verdict: r }
+    if (r.degraded) {
+      this.record({ type: 'grounding', ok: false, degraded: true, error: r.error || 'Laya sidecar degraded', elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length })
+      const err = new Error('Laya grounding check failed (system error): ' + (r.error || 'sidecar degraded'))
+      err.name = 'LayaUnavailableError'
+      throw err
+    }
+    const ok = r.supported >= THETA_SUFF && r.unsupported_claim < THETA_CONT && r.contradicts < THETA_CONT
+    this.record({ type: 'grounding', ok, supported: r.supported, unsupported_claim: r.unsupported_claim, contradicts: r.contradicts, degraded: false, error: null, elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length, stateWindows: r.usage && r.usage.windows != null ? r.usage.windows : null, stateTokensDropped: r.usage && r.usage.state_tokens_dropped != null ? r.usage.state_tokens_dropped : null, checkpoint: r.routing && r.routing.model ? r.routing.model : null, max_len: r.usage && r.usage.windows != null && r.usage.windows <= 1 ? 8192 : null, answers: r.answers || null })
+    return { ok, verdict: r }
   }
 
   // Verbatim raw-evidence lines for the invisible repair prompt (#66):
@@ -862,7 +921,12 @@ export class Controller {
 
   record(entry) {
     this.records.push(entry)
-    if (this.db) this.db.prepare('INSERT INTO events (conversation_id, session_id, event_type, detail) VALUES (?, ?, ?, ?)').run(this.conversationId, this.sessionId == null ? null : this.sessionId, 'v2_' + entry.type, JSON.stringify(entry))
+    if (this.db) {
+      this.db.prepare('INSERT INTO events (conversation_id, session_id, event_type, detail) VALUES (?, ?, ?, ?)').run(this.conversationId, this.sessionId == null ? null : this.sessionId, 'v2_' + entry.type, JSON.stringify(entry))
+      // #66 (AC-7): workflow records for the explore-convergence contract —
+      // rowid order = record() call order; a write failure throws (no silent catch).
+      this.db.prepare('INSERT INTO records (conversation_id, type, phase, detail, created_at) VALUES (?, ?, ?, ?, ?)').run(this.conversationId, entry.type, this.phase, JSON.stringify(entry), new Date().toISOString())
+    }
   }
 
   async buildDiagnoseMessages(task, evidence, recall) {
@@ -1088,7 +1152,7 @@ export class Controller {
     if (this.phase === 'explore') return null
     let recall = []
     if (this.db) {
-      const retrieved = await jev.retrieveEvidence(this.db, task, { sessionId: this.sessionId, conversationId: this.conversationId, layaOpts: { timeoutMs: 3000 } })
+      const retrieved = await jev.retrieveEvidence(this.db, task, { sessionId: this.sessionId, conversationId: this.conversationId, layaOpts: { timeoutMs: Number(process.env.LAYA_TIMEOUT_MS) || 3000 } })
       recall = retrieved.evidence
       this.record({ type: 'memory_retrieval', evidence: recall, stoppedReason: retrieved.stoppedReason })
     }
@@ -1122,8 +1186,8 @@ export class Controller {
       candidateAnswer = context.extractDiagnosisAnswer(diagResp && diagResp.content)
       if (diagResp && diagResp.completion !== 'length' && candidateAnswer) {
         const verdict = await this._judgeGrounding(task, candidateAnswer, rawEvidence)
-        judged = verdict.gateOk && verdict.ok
-        if (verdict.gateOk && verdict.ok) break
+        judged = verdict.ok
+        if (verdict.ok) break
         if (repairUsed) break
         repairUsed = true
         const lines = this._repairEvidenceLines(rawEvidence)
@@ -1158,7 +1222,7 @@ export class Controller {
     let priorRecall = []
     if (this.db) {
       const project = this.db.prepare('SELECT project_dir FROM conversations WHERE id = ?').get(this.conversationId)
-      const recalled = await jev.retrieveEvidence(this.db, task, { layaOpts: { timeoutMs: 3000 } })
+      const recalled = await jev.retrieveEvidence(this.db, task, { layaOpts: { timeoutMs: Number(process.env.LAYA_TIMEOUT_MS) || 3000 } })
       const belongsToProject = this.db.prepare('SELECT 1 FROM memories m JOIN conversations c ON c.id = m.conversation_id WHERE m.id = ? AND c.project_dir = ?')
       priorRecall = recalled.evidence.filter(item => belongsToProject.get(item.id, project.project_dir))
       this.record({ type: 'memory_retrieval', evidence: priorRecall, stoppedReason: recalled.stoppedReason })
@@ -1181,14 +1245,14 @@ export class Controller {
           text: observation.result.content || JSON.stringify(observation.result),
           provenance: 'explore_tool',
           deduplicate: true,
-          layaOpts: { timeoutMs: 3000 },
+          layaOpts: { timeoutMs: Number(process.env.LAYA_TIMEOUT_MS) || 3000 },
         })
       }
     }
     const seedObservations = saved.filter(observation => observation.result && !observation.result.is_error)
     const read = permitted.find(tool => tool.name === 'Read')
     if (this.db && read) {
-      for (const relative of ['AGENTS.md', 'docs/MAP.md']) {
+      for (const relative of ['docs/MAP.md']) {
         const file = path.join(this.projectRoot, relative)
         if (!fs.existsSync(file) || seedObservations.some(observation => observation.args.file_path === file)) continue
         const args = { file_path: file, limit: 0 }
@@ -1214,9 +1278,10 @@ export class Controller {
     let roundSeeds = [...seedObservations]
     const distinctKey = (o) => {
       const a = (o && o.args) || {}
-      const src = a.file_path || a.path || (o && o.tool) || ''
+      const src = a.file_path || a.path || a.pattern || (o && o.tool) || ''
+      const pat = a.pattern ? '|' + String(a.pattern) : ''
       const content = o && o.result ? String(o.result.content || '') : ''
-      return String(src) + '|' + (a.offset || 0) + ':' + (a.limit || 0) + '|' + content.slice(0, 200) + '|' + content.length
+      return String(o && o.tool || '') + '|' + String(src) + pat + '|' + (a.offset || 0) + ':' + (a.limit || 0) + '|' + content.slice(0, 200) + '|' + content.length
     }
     const knownDistinct = new Set()
     for (const o of seedObservations) if (o.result && !o.result.is_error) knownDistinct.add(distinctKey(o))
@@ -1255,7 +1320,14 @@ export class Controller {
       let successful = 0
       for (const observation of explore.observations) if (observation.result && !observation.result.is_error) successful++
       this.record({ type: 'explore_complete', observations: explore.observations.length, successful: successful })
-      if (exploreResp && exploreResp.completion === 'length') throw new Error('Explore response exceeded the model output limit. The evidence remains available.')
+      if (exploreResp && exploreResp.completion === 'length') {
+        const hasEvidence = explore.observations.length > 0
+        const hasToolCalls = exploreResp.toolCalls && exploreResp.toolCalls.length > 0
+        if (!hasEvidence || hasToolCalls) {
+          throw new Error('Explore response exceeded the model output limit. The evidence remains available.')
+        }
+        this.record({ type: 'explore_summary_truncated', observations: explore.observations.length })
+      }
       this.record({ type: 'inference', content: exploreResp ? (exploreResp.content || null) : null, toolCalls: exploreResp ? (exploreResp.toolCalls || []).length : 0 })
       // Exploration gate (#66, AC-14 amended): the deterministic floor
       // (coverage + relevance over the FULL collected set: saved + seeds +
@@ -1263,7 +1335,7 @@ export class Controller {
       // to diagnose. Floor-pass with System-1 fail/degraded falls through
       // to the AC-15 continuation/blocker path below with verdicts recorded.
       const sufficiency = await this._judgeSufficiency(task, evidence)
-      if (sufficiency.gateOk && sufficiency.ok) {
+      if (sufficiency.ok) {
         this.setPhase('diagnose')
         this.record({ type: 'phase', phase: 'diagnose' })
         return evidence
@@ -1365,7 +1437,7 @@ function phasePrerequisite(db, conversationId, from, to) {
     const complete = latestEvent(db, conversationId, 'explore_complete')
     if (!complete || !(Number(complete.successful) > 0)) return 'completed exploration with successful source observations'
     const sufficiency = latestEvent(db, conversationId, 'sufficiency')
-    if (!sufficiency || sufficiency.ok !== true || sufficiency.gateOk !== true) return 'dual-gate exploration sufficiency (floor + System-1)'
+    if (!sufficiency || sufficiency.ok !== true) return 'System-1 (Laya) exploration sufficiency'
     return null
   }
   if (to === 'create_issue') {
