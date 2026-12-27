@@ -1132,7 +1132,7 @@ initSystem1Engine(effectiveSettings)
 bridge.onSubmit = async (text) => {
   const v2Mode = process.env.NEHANDA_V2 === '1'
   const command = text.trim().split(/\s+/)
-  const v2Command = v2Mode && ['/resume', '/retry', '/commit', '/done'].includes(command[0])
+  const v2Command = v2Mode && ['/resume', '/retry', '/commit', '/done', '/batch'].includes(command[0])
   bridge.updateSpinner('Analyzing')
   const shown = redactSensitiveCommand(text)
   if (shown === text && bridge.inputHistory.at(-1) !== text) {
@@ -1166,7 +1166,7 @@ bridge.onSubmit = async (text) => {
     const workspace = v2Mode
       ? (spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: process.cwd(), encoding: 'utf8' }).stdout || '').trim() || process.cwd()
       : process.cwd()
-    if (v2Command) {
+    if (v2Command && command[0] !== '/batch') {
       const current = sessionDb.prepare('SELECT id FROM conversations WHERE id = ? AND phase != ?').get(bridge.convId, 'idle')
       const active = command[1]
         ? sessionDb.prepare('SELECT id FROM conversations WHERE id = ? AND project_dir IN (?, ?) AND phase != ?').get(command[1], workspace, process.cwd(), 'idle')
@@ -1318,7 +1318,64 @@ bridge.onSubmit = async (text) => {
         io.println(`Session ${bridge.convId} at ${v2.phase}.`)
         if (command[0] === '/commit') await v2.commitVerifiedChanges()
         else if (command[0] === '/done') v2.acknowledgeReset()
-        else await v2.resumeRun()
+        else if (command[0] === '/batch') {
+          let specPath = command[1]
+          if (!specPath) {
+            const confirmed = v2.findConfirmedPlans()
+            const menuLines = ['Batch Mode Menu:']
+            if (confirmed.length) {
+              menuLines.push(...confirmed.map((p, idx) => `  [${idx + 1}] Confirmed plan: ${p.title} (${p.phase}, ${p.files.length} files)`))
+            }
+            menuLines.push('  Enter a plan number, or a .yml/.md batch file path (empty to cancel):')
+            const choice = await io.ask(menuLines.join('\n'))
+            const trimmed = choice ? String(choice).trim() : ''
+            if (!trimmed) {
+              io.println('Batch cancelled.')
+            } else if (/^\d+$/.test(trimmed) && confirmed[Number(trimmed) - 1]) {
+              const picked = confirmed[Number(trimmed) - 1]
+              const spec = {
+                version: 1,
+                title: picked.title,
+                mode: 'governed',
+                issue: '#77',
+                allowed_paths: picked.files.length ? picked.files : ['.'],
+                tasks: picked.files.map((f, idx) => ({
+                  id: `T-${String(idx + 1).padStart(3, '0')}`,
+                  action: `Implement approved changes for ${f}`,
+                  tools: ['Read', 'Edit', 'Bash'],
+                  pass_cmd: 'npm test',
+                  gate: false,
+                })),
+              }
+              const campaign = v2.startBatchCampaign(spec)
+              io.println(`Started batch campaign ${campaign.id} (${campaign.tasks.length} tasks).`)
+              let step
+              do {
+                step = await v2.runBatchStep(campaign.id)
+                io.println(`Batch ${step.taskId || 'campaign'}: ${step.status}`)
+              } while (step.status === 'done')
+            } else {
+              specPath = trimmed
+            }
+          }
+          if (specPath) {
+            const resolvedSpec = resolveWithinWorkspace(path.resolve(rt.cwd, specPath), workspace)
+            const rawSpec = fs.readFileSync(resolvedSpec, 'utf8')
+            const spec = v2.validateBatchSpec(rawSpec, { format: resolvedSpec.endsWith('.md') ? 'md' : 'yml' })
+            const ok = await io.ask(`Start batch "${spec.title}" (${spec.mode}, ${spec.tasks.length} tasks)? [y/N] `)
+            if (ok && ['y', 'yes'].includes(String(ok).trim().toLowerCase())) {
+              const campaign = v2.startBatchCampaign(spec, { external: spec.mode === 'standalone' })
+              io.println(`Started batch campaign ${campaign.id}.`)
+              let step
+              do {
+                step = await v2.runBatchStep(campaign.id)
+                io.println(`Batch ${step.taskId || 'campaign'}: ${step.status}`)
+              } while (step.status === 'done')
+            } else {
+              io.println('Batch cancelled.')
+            }
+          }
+        } else await v2.resumeRun()
       } else {
         // UX Step 2 (#66): the operator decides whether this turn runs the
         // governed SDLC. Declining falls through to a plain model answer —

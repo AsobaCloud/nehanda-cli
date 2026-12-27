@@ -227,3 +227,37 @@ CREATE TABLE IF NOT EXISTS records (
   detail TEXT,
   created_at TEXT
 );
+
+-- #77: Batch Mode campaigns and atomic 1-Task-ID-per-turn execution log
+CREATE TABLE IF NOT EXISTS batch_campaigns (
+  id                 TEXT PRIMARY KEY,
+  conversation_id    TEXT NOT NULL,
+  project_dir        TEXT NOT NULL,
+  title              TEXT NOT NULL,
+  mode               TEXT NOT NULL CHECK (mode IN ('governed', 'standalone')),
+  issue_ref          TEXT,
+  pinned_provider    TEXT,
+  pinned_model       TEXT,
+  allowed_paths_json TEXT NOT NULL,
+  spec_json          TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'gate', 'blocked', 'completed')),
+  created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS batch_tasks (
+  id                   TEXT NOT NULL,
+  campaign_id          TEXT NOT NULL REFERENCES batch_campaigns(id),
+  ordinal              INTEGER NOT NULL,
+  action               TEXT NOT NULL,
+  tools_json           TEXT NOT NULL,
+  pass_cmd             TEXT NOT NULL,
+  negative_control_cmd TEXT,
+  depends_on_json      TEXT NOT NULL DEFAULT '[]',
+  gate                 INTEGER NOT NULL DEFAULT 0 CHECK (gate IN (0, 1)),
+  status               TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'done', 'blocked', 'gate')),
+  proof_path           TEXT,
+  error_path           TEXT,
+  updated_at           TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (campaign_id, id)
+);

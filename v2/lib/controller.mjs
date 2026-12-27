@@ -1,7 +1,10 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import * as childProcess from 'node:child_process'
+import Database from 'better-sqlite3'
+import { validateBatchSpec as validateBatchSpecImpl } from './batch/spec.mjs'
 import * as loop from './loop.mjs'
 import { TOOLS } from './tools/index.mjs'
 import { canTransition, toolAdmissionForPhase } from './workflow/machine.mjs'
@@ -51,13 +54,19 @@ export class Controller {
     this.contextTokens = options.contextTokens || 32768
     this.outputTokens = options.outputTokens || 4096
     this.temperature = typeof options.temperature === 'number' ? options.temperature : 0.2
+    this.exploreMaxIterations = options.exploreMaxIterations || undefined
     this.tools = options.tools || TOOLS
     this.db = options.db
+    if (!this.db && options.dbPath) {
+      this.db = new Database(options.dbPath)
+      const schemaPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../schema.sql')
+      if (fs.existsSync(schemaPath)) this.db.exec(fs.readFileSync(schemaPath, 'utf8'))
+    }
     this.sessionId = options.sessionId || null
-    this.conversationId = options.conversationId
+    this.conversationId = options.conversationId || ('conv-' + crypto.randomUUID())
     this.onToolStart = options.onToolStart
     this.onToolResult = options.onToolResult
-    this.ask = options.ask || null
+    this.ask = options.ask || options.askOperator || null
     this.github = options.github || (input => github.runGitHub(this.projectRoot, input))
     this.onPhase = onPhase
     this.onMessage = onMessage
@@ -1305,6 +1314,7 @@ export class Controller {
         recall: priorRecall, seedObservations: roundSeeds,
         extraMessages: feedback ? [feedback] : undefined,
         inputByteBudget: this.contextTokens - this.outputTokens - 2048,
+        maxIterations: this.exploreMaxIterations,
         requireObservation: true, permittedTools: permitted, provider: this.provider, temperature: this.temperature,
         hasPriorObservations: roundSeeds.some(observation => observation.result && !observation.result.is_error),
         isCancelled: () => this.cancelRequested, onObservation: observe,
@@ -1355,6 +1365,209 @@ export class Controller {
       feedback = { role: 'user', content: 'Exploration incomplete: insufficient evidence. Continue targeted retrieval using Read, Grep, or Glob before declaring exploration complete.' }
       roundSeeds = evidence
     }
+  }
+
+  validateBatchSpec(raw, options = {}) {
+    return validateBatchSpecImpl(raw, { cwd: this.cwd, ...options })
+  }
+
+  findConfirmedPlans() {
+    if (!this.db) return []
+    const rows = this.db.prepare(`
+      SELECT c.id AS conversationId, c.phase, c.project_dir AS projectDir, c.last_active AS lastActive, e.detail
+      FROM conversations c
+      JOIN events e ON e.conversation_id = c.id AND e.event_type = 'plan_approval'
+      WHERE c.phase != 'done'
+        AND (c.id = ? OR c.project_dir IN (?, ?))
+      ORDER BY CASE WHEN c.id = ? THEN 0 ELSE 1 END, c.last_active DESC, e.id DESC
+    `).all(this.conversationId, this.projectRoot, this.cwd, this.conversationId)
+
+    const seen = new Set()
+    const results = []
+    for (const row of rows) {
+      if (seen.has(row.conversationId)) continue
+      let approval
+      try { approval = JSON.parse(row.detail) } catch { continue }
+      if (!approval || approval.approved !== true || !approval.planHash) continue
+      const planRow = this.db.prepare(`
+        SELECT detail FROM events
+        WHERE conversation_id = ? AND event_type = 'plan'
+        ORDER BY id DESC LIMIT 1
+      `).get(row.conversationId)
+      if (!planRow) continue
+      let plan
+      try { plan = JSON.parse(planRow.detail) } catch { continue }
+      if (!plan || plan.planHash !== approval.planHash) continue
+      seen.add(row.conversationId)
+      results.push({
+        conversationId: row.conversationId,
+        phase: row.phase,
+        active: row.conversationId === this.conversationId,
+        planHash: plan.planHash,
+        title: plan.title || 'Untitled plan',
+        files: Array.isArray(plan.files) ? plan.files : [],
+        functions: Array.isArray(plan.functions) ? plan.functions : [],
+        scenarios: Array.isArray(plan.scenarios) ? plan.scenarios : [],
+        testMapping: Array.isArray(plan.testMapping) ? plan.testMapping : [],
+      })
+    }
+    return results
+  }
+
+  startBatchCampaign(specOrRaw, options = {}) {
+    if (!this.db) throw new Error('Database required to start a batch campaign')
+    const spec = typeof specOrRaw === 'string'
+      ? this.validateBatchSpec(specOrRaw, options)
+      : this.validateBatchSpec(specOrRaw, options)
+
+    const blockedEarlyPhases = new Set(['explore', 'diagnose', 'create_issue', 'create_tests'])
+    if (blockedEarlyPhases.has(this.phase) && !options.external) {
+      const hasApproval = this.findConfirmedPlans().some(p => p.active)
+      if (!hasApproval) {
+        throw new Error(`Batch mode requires an approved plan. Finish create_tests (RED) and planning approval before leaving ${this.phase}.`)
+      }
+    }
+
+    const id = 'batch-' + crypto.randomUUID().slice(0, 8)
+    const pinnedProvider = spec.pin?.provider || this.provider?.name || null
+    const pinnedModel = spec.pin?.model || this.provider?.model || null
+
+    this.db.prepare(
+      "INSERT OR IGNORE INTO conversations (id, project_dir, phase) VALUES (?, ?, ?)"
+    ).run(this.conversationId, this.projectRoot, this.phase)
+
+    this.db.prepare(`
+      INSERT INTO batch_campaigns (
+        id, conversation_id, project_dir, title, mode, issue_ref,
+        pinned_provider, pinned_model, allowed_paths_json, spec_json, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')
+    `).run(
+      id,
+      this.conversationId,
+      this.projectRoot,
+      spec.title,
+      spec.mode,
+      spec.issue || null,
+      pinnedProvider,
+      pinnedModel,
+      JSON.stringify(spec.allowed_paths),
+      JSON.stringify(spec)
+    )
+
+    const insertTask = this.db.prepare(`
+      INSERT INTO batch_tasks (
+        id, campaign_id, ordinal, action, tools_json, pass_cmd,
+        negative_control_cmd, depends_on_json, gate, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'todo')
+    `)
+    spec.tasks.forEach((t, idx) => {
+      insertTask.run(
+        t.id,
+        id,
+        idx,
+        t.action,
+        JSON.stringify(t.tools),
+        t.pass_cmd,
+        t.negative_control_cmd || null,
+        JSON.stringify(t.depends_on || []),
+        t.gate ? 1 : 0
+      )
+    })
+
+    return { id, title: spec.title, mode: spec.mode, status: 'running', tasks: spec.tasks }
+  }
+
+  async runBatchStep(campaignId) {
+    if (!this.db) throw new Error('Database required for batch execution')
+    const campaign = this.db.prepare('SELECT * FROM batch_campaigns WHERE id = ?').get(campaignId)
+    if (!campaign) throw new Error('Unknown batch campaign: ' + campaignId)
+    if (campaign.status === 'blocked') return { status: 'blocked', campaignId }
+    if (campaign.status === 'completed') return { status: 'completed', campaignId }
+
+    const tasks = this.db.prepare('SELECT * FROM batch_tasks WHERE campaign_id = ? ORDER BY ordinal ASC').all(campaignId)
+    const doneIds = new Set(tasks.filter(t => t.status === 'done').map(t => t.id))
+
+    const nextTask = tasks.find(t => {
+      if (t.status !== 'todo' && t.status !== 'gate') return false
+      const deps = JSON.parse(t.depends_on_json || '[]')
+      return deps.every(d => doneIds.has(d))
+    })
+
+    if (!nextTask) {
+      this.db.prepare("UPDATE batch_campaigns SET status = 'completed', updated_at = datetime('now') WHERE id = ?").run(campaignId)
+      if (campaign.mode === 'governed' && this.phase === 'implement') {
+        this.setPhase('verify')
+      }
+      return { status: 'completed', campaignId }
+    }
+
+    if (nextTask.gate === 1) {
+      const approved = await this.askOperator(`⛔GATE before task ${nextTask.id}: ${nextTask.action}. Proceed? [y/N]`)
+      if (!approved) {
+        this.db.prepare("UPDATE batch_tasks SET status = 'gate', updated_at = datetime('now') WHERE campaign_id = ? AND id = ?").run(campaignId, nextTask.id)
+        this.db.prepare("UPDATE batch_campaigns SET status = 'gate', updated_at = datetime('now') WHERE id = ?").run(campaignId)
+        return { taskId: nextTask.id, status: 'gate' }
+      }
+    }
+
+    const campaignDir = path.join(os.tmpdir(), 'nehanda-batch-' + campaignId)
+    fs.mkdirSync(campaignDir, { recursive: true })
+    const proofPath = path.join(campaignDir, `${nextTask.id}-proof.log`)
+
+    const response = await this.provider.complete({
+      messages: [
+        { role: 'system', content: `Execute ONLY Task ${nextTask.id}. Do not bundle other tasks.` },
+        { role: 'user', content: JSON.stringify({ id: nextTask.id, action: nextTask.action, allowed_paths: JSON.parse(campaign.allowed_paths_json), proof_path: proofPath }) },
+      ],
+      tools: [],
+      temperature: this.temperature,
+    })
+
+    fs.writeFileSync(proofPath, String(response?.content || `Executed ${nextTask.id}\n`), 'utf8')
+
+    // Post-turn deterministic verifier (outside model loop)
+    const passRes = childProcess.spawnSync('sh', ['-c', nextTask.pass_cmd], { cwd: this.cwd, encoding: 'utf8' })
+    let negFailed = false
+    let negOutput = ''
+    if (passRes.status === 0 && nextTask.negative_control_cmd) {
+      const negRes = childProcess.spawnSync('sh', ['-c', nextTask.negative_control_cmd], { cwd: this.cwd, encoding: 'utf8' })
+      if (negRes.status !== 0) {
+        negFailed = true
+        negOutput = (negRes.stdout || '') + (negRes.stderr || '')
+      }
+    }
+
+    if (passRes.status !== 0 || negFailed || !fs.existsSync(proofPath)) {
+      const errorPath = path.join(campaignDir, `${nextTask.id}-error.log`)
+      const errText = negFailed
+        ? `Negative control failed:\n${negOutput}`
+        : `pass_cmd exited ${passRes.status}:\n${passRes.stdout || ''}${passRes.stderr || ''}`
+      fs.writeFileSync(errorPath, errText, 'utf8')
+      this.db.prepare("UPDATE batch_tasks SET status = 'blocked', error_path = ?, updated_at = datetime('now') WHERE campaign_id = ? AND id = ?").run(errorPath, campaignId, nextTask.id)
+      this.db.prepare("UPDATE batch_campaigns SET status = 'blocked', updated_at = datetime('now') WHERE id = ?").run(campaignId)
+      const fixId = `${nextTask.id}-fix`
+      const existsFix = this.db.prepare('SELECT 1 FROM batch_tasks WHERE campaign_id = ? AND id = ?').get(campaignId, fixId)
+      if (!existsFix) {
+        this.db.prepare(`
+          INSERT INTO batch_tasks (id, campaign_id, ordinal, action, tools_json, pass_cmd, depends_on_json, gate, status)
+          VALUES (?, ?, ?, ?, ?, ?, '[]', 1, 'todo')
+        `).run(fixId, campaignId, nextTask.ordinal, `Fix blocked task ${nextTask.id}`, nextTask.tools_json, nextTask.pass_cmd)
+      }
+      return { taskId: nextTask.id, status: 'blocked', errorPath }
+    }
+
+    this.db.prepare("UPDATE batch_tasks SET status = 'done', proof_path = ?, updated_at = datetime('now') WHERE campaign_id = ? AND id = ?").run(proofPath, campaignId, nextTask.id)
+    const remaining = this.db.prepare("SELECT COUNT(*) AS n FROM batch_tasks WHERE campaign_id = ? AND status != 'done'").get(campaignId).n
+    if (remaining === 0) {
+      this.db.prepare("UPDATE batch_campaigns SET status = 'completed', updated_at = datetime('now') WHERE id = ?").run(campaignId)
+      if (campaign.mode === 'governed' && this.phase === 'implement') {
+        this.setPhase('verify')
+      }
+    } else {
+      this.db.prepare("UPDATE batch_campaigns SET status = 'running', updated_at = datetime('now') WHERE id = ?").run(campaignId)
+    }
+
+    return { taskId: nextTask.id, status: 'done', proofPath }
   }
 }
 
