@@ -3,7 +3,8 @@
 // T3 [RED] — config schema tests (AC-01, AC-02 half 1).
 //
 // Doc: .issues/kev-integration-contract.md §1 "Config Schema" (system1 block:
-//   engine enum "laya"|"kev-0.8b", default "laya", fails loudly — no silent
+//   engine enum "laya"|"kev-0.8b", default "kev-0.8b" (the fine-tuned
+//   asoba/nehanda-decision-v2 judge), fails loudly — no silent
 //   fallback; kevUrl default http://127.0.0.1:8008/v1/systemone;
 //   timeoutMs 3000; coldTimeoutMs 90000) and AC-01/AC-02.
 // Code: lib/settings.mjs:5 (DEFAULT_EFFECTIVE), :32 (bootstrapSettings),
@@ -61,13 +62,13 @@ function fetchSpy() {
 
 // AC-01 — Given a persisted/config `system1.engine` of an invalid value (e.g. "foo"),
 // When the config is loaded or updated, Then validation fails loudly (throws);
-// the system must NOT silently fall back to "laya".
+// the system must NOT silently fall back to any engine (no coercion).
 test('AC-01 updateEffectiveSettings rejects invalid system1.engine and keeps prior engine', () => {
   const ws = makeWs()
   try {
     // Establish a valid baseline engine first (default path — no file).
     bootstrapSettings(ws.db, ws.dir)
-    assert.equal(getEffectiveSettings(ws.db).system1?.engine, 'laya', 'baseline engine should be laya')
+    assert.equal(getEffectiveSettings(ws.db).system1?.engine, 'kev-0.8b', 'baseline engine should be the kev-0.8b default')
 
     // When: patch with an invalid engine value.
     assert.throws(
@@ -78,7 +79,7 @@ test('AC-01 updateEffectiveSettings rejects invalid system1.engine and keeps pri
 
     // Then: no silent fallback / no partial acceptance — persisted engine unchanged.
     const after = getEffectiveSettings(ws.db)
-    assert.equal(after.system1?.engine, 'laya', 'rejected update must not leave engine="foo" or mutate settings')
+    assert.equal(after.system1?.engine, 'kev-0.8b', 'rejected update must not leave engine="foo" or mutate settings')
   } finally {
     cleanupWs(ws)
   }
@@ -86,7 +87,7 @@ test('AC-01 updateEffectiveSettings rejects invalid system1.engine and keeps pri
 
 // AC-01 (startup path) — Given a settings file with `system1.engine = "foo"`,
 // When bootstrapSettings runs at startup, Then it throws (UI exits non-zero),
-// not silently coerces to "laya".
+// not silently coerces to "kev-0.8b".
 test('AC-01 bootstrapSettings throws on invalid system1.engine in settings file', () => {
   const ws = makeWs()
   try {
@@ -122,17 +123,17 @@ test('AC-01 valid engine values and engine-less patches are accepted', () => {
 })
 
 // AC-02 half 1 — Given no `system1` block anywhere (no settings file, fresh db),
-// When settings bootstrap + read run, Then the effective engine is "laya" with
-// contract defaults, and NO outbound request is made to 127.0.0.1:8008.
-test('AC-02 half 1 default purity: engine=laya, contract defaults, zero 8008 traffic', () => {
+// When settings bootstrap + read run, Then the effective engine is "kev-0.8b" with
+// contract defaults, and NO outbound request is made to 127.0.0.1:8008 at bootstrap.
+test('AC-02 half 1 default purity: engine=kev-0.8b, contract defaults, zero 8008 traffic', () => {
   const ws = makeWs()
   const spy = fetchSpy()
   try {
     const boot = bootstrapSettings(ws.db, ws.dir)
     const eff = getEffectiveSettings(ws.db)
 
-    assert.equal(boot.system1?.engine, 'laya', 'bootstrap result must default engine to laya')
-    assert.equal(eff.system1?.engine, 'laya', 'effective settings must default engine to laya')
+    assert.equal(boot.system1?.engine, 'kev-0.8b', 'bootstrap result must default engine to kev-0.8b')
+    assert.equal(eff.system1?.engine, 'kev-0.8b', 'effective settings must default engine to kev-0.8b')
     assert.equal(eff.system1?.kevUrl, KEV_DEFAULT_URL, 'kevUrl default per contract §1')
     assert.equal(eff.system1?.timeoutMs, 3000, 'timeoutMs default per contract §1')
     assert.equal(eff.system1?.coldTimeoutMs, 90000, 'coldTimeoutMs default per contract §1 (covers measured 67,811ms prefill)')
@@ -146,9 +147,9 @@ test('AC-02 half 1 default purity: engine=laya, contract defaults, zero 8008 tra
 })
 
 // AC-02 half 1 (file variant) — Given a settings file WITHOUT a system1 block,
-// When settings load, Then engine still defaults to "laya" (block absence, not
+// When settings load, Then engine still defaults to "kev-0.8b" (block absence, not
 // file absence, is the trigger).
-test('AC-02 half 1 settings file without system1 block still defaults to laya', () => {
+test('AC-02 half 1 settings file without system1 block still defaults to kev-0.8b', () => {
   const ws = makeWs()
   const spy = fetchSpy()
   try {
@@ -158,40 +159,48 @@ test('AC-02 half 1 settings file without system1 block still defaults to laya', 
       JSON.stringify({ model_config: { provider: 'zhipu', model_id: 'glm_4_7_flash', base_url: null } }),
     )
     const eff = bootstrapSettings(ws.db, ws.dir)
-    assert.equal(eff.system1?.engine, 'laya', 'missing system1 block must default to laya')
-    assert.equal(spy.calls.filter(u => u.includes('127.0.0.1:8008')).length, 0, 'no 8008 traffic when engine=laya')
+    assert.equal(eff.system1?.engine, 'kev-0.8b', 'missing system1 block must default to kev-0.8b')
+    assert.equal(spy.calls.filter(u => u.includes('127.0.0.1:8008')).length, 0, 'no 8008 traffic at bootstrap')
   } finally {
     spy.done()
     cleanupWs(ws)
   }
 })
 
-// AC-02 half 2 — Given a default (laya) effective config, when the UI startup
-// path runs bootstrapSettings + initSystem1Engine (T16: bin/nehanda-ui.mjs
-// module scope), Then a previously registered predict override is CLEARED
-// (Laya sidecar path restored) and no traffic reaches port 8008. The
-// predict override is module-global state in lib/laya.mjs — exactly what
-// startup inherits if a prior engine left it registered.
-test('AC-02 half 2 startup init: default laya config clears the predict override, zero 8008 traffic', async () => {
+// AC-02 half 2 — Given a default effective config (engine=kev-0.8b), when the
+// UI startup path runs bootstrapSettings + initSystem1Engine (T16:
+// bin/nehanda-ui.mjs module scope), Then the KEV predict override is
+// REGISTERED (contract §3, AC-02 half 2) and a subsequent System-1 call is
+// routed through the KEV adapter (routing.model === "kev-0.8b"). This is the
+// inverse of the old laya-default behavior (which cleared any prior
+// override): a fresh process now starts with the fine-tune judge active.
+test('AC-02 half 2 startup init: default kev-0.8b config registers the KEV adapter (routes System-1 through KEV)', async () => {
   const ws = makeWs()
-  const spy = fetchSpy()
+  const mock = await startKevMock()
   try {
-    // A previous engine left the override registered (sentinel marker).
-    setLayaPredictOverride(async () => ({ answers: {}, usage: {}, routing: { model: 'marker-engine' } }))
-
-    // When: startup bootstrap + engine init on a fresh default config.
-    const settings = bootstrapSettings(ws.db, ws.dir)
+    // Seed the db with the default engine but point kevUrl at the local mock
+    // (no settings file; we override the resolved block directly so the test
+    // never touches the real :8008). initSystem1Engine takes a settings object.
+    const settings = {
+      ...getEffectiveSettings(ws.db),
+      system1: {
+        engine: 'kev-0.8b',
+        kevUrl: mock.url,
+        timeoutMs: 3000,
+        coldTimeoutMs: 90000,
+      },
+    }
     initSystem1Engine(settings)
 
-    // Then: override cleared — the next System-1 call does not use the marker
-    // and no KEV traffic occurs (the sidecar path never uses fetch).
+    // Then: the KEV adapter is registered — the next System-1 call routes
+    // through it and reports routing.model === "kev-0.8b".
     const res = await queryLaya('state', { sufficient: { type: 'noul', question: 'q' } })
-    assert.notEqual(res.routing?.model, 'marker-engine', 'startup init must clear the previously registered override for laya')
-    const kevTraffic = spy.calls.filter(u => u.includes('127.0.0.1:8008') || u.includes(':8008/'))
-    assert.equal(kevTraffic.length, 0, `default (laya) startup must not touch port 8008, saw: ${JSON.stringify(kevTraffic)}`)
+    assert.equal(res.routing?.model, 'kev-0.8b', 'startup init must register the KEV adapter for the default engine')
+    const kevTraffic = mock.hits.count
+    assert.ok(kevTraffic >= 1, `startup default must route System-1 through the KEV adapter (saw ${kevTraffic} adapter requests)`)
   } finally {
     clearLayaPredictOverride()
-    spy.done()
+    await mock.close()
     cleanupWs(ws)
   }
 })
@@ -202,11 +211,11 @@ test('AC-02 half 2 startup init: default laya config clears the predict override
 // Given/When/Then per AGENTS.md §1.6.
 
 // Given a settings object with system1 explicitly null, when effectiveSystem1
-// resolves it, Then it returns the contract defaults (laya + defaults) —
+// resolves it, Then it returns the contract defaults (kev-0.8b + defaults) —
 // null is treated as absent, same as a missing block.
 test('AC-01 validation: system1 null resolves to contract defaults', () => {
   const s1 = effectiveSystem1({ system1: null })
-  assert.equal(s1.engine, 'laya')
+  assert.equal(s1.engine, 'kev-0.8b')
   assert.equal(s1.kevUrl, KEV_DEFAULT_URL)
   assert.equal(s1.timeoutMs, 3000)
   assert.equal(s1.coldTimeoutMs, 90000)
@@ -385,7 +394,7 @@ test('AC-01 update path: invalid kevUrl patch throws and persists nothing', () =
     )
     const after = getEffectiveSettings(ws.db)
     assert.equal(after.system1.kevUrl, KEV_DEFAULT_URL, 'invalid patch must not be persisted')
-    assert.equal(after.system1.engine, 'laya', 'engine must remain laya after rejected patch')
+    assert.equal(after.system1.engine, 'kev-0.8b', 'engine must remain the kev-0.8b default after rejected patch')
   } finally {
     cleanupWs(ws)
   }

@@ -9,7 +9,9 @@
 // patch, {print}) — KEV target (engine change or kevUrl/timeout change) probes
 // BEFORE persisting (D6: cold budget, minimal payload); failure → no persist,
 // no fallback, print exact error + `python -m kev.serve --run
-// jaredpalmer/kev-0.8b --port <port>` (port parsed from kevUrl).
+// asoba/nehanda-decision-v2 --port <port>` (port parsed from kevUrl). The
+// launch hint names the fine-tune checkpoint (asoba/nehanda-decision-v2),
+// not the upstream jaredpalmer/kev-0.8b model.
 //
 // Behavioral spec (Given/When/Then) — S1 (AC-03):
 //   Given engine "laya" (default), a free (down) port, and a marker override
@@ -50,16 +52,16 @@ import net from 'node:net'
 import http from 'node:http'
 
 import { openStore, closeStore } from '../../lib/store.mjs'
-import { getEffectiveSettings } from '../../lib/settings.mjs'
+import { getEffectiveSettings, effectiveSystem1 } from '../../lib/settings.mjs'
 import {
   setLayaPredictOverride,
   clearLayaPredictOverride,
   queryLaya,
 } from '../../lib/laya.mjs'
-import { applySystem1Engine } from '../../lib/system1.mjs'
+import { applySystem1Engine, initSystem1Engine } from '../../lib/system1.mjs'
 
 const KEV_DEFAULT_URL = 'http://127.0.0.1:8008/v1/systemone'
-const LAUNCH_CMD_PREFIX = 'python -m kev.serve --run jaredpalmer/kev-0.8b --port '
+const LAUNCH_CMD_PREFIX = 'python -m kev.serve --run asoba/nehanda-decision-v2 --port '
 const Q = { sufficient: { type: 'noul', question: 'q' } }
 
 // Mock kev.serve /v1/systemone on a free 127.0.0.1 port (same pattern as
@@ -176,9 +178,13 @@ test('S1 AC-03: kev-0.8b with port down → preflight fails, NOT persisted, exac
     // Fails the preflight.
     assert.equal(result.ok, false, `switch must fail when the KEV server is unreachable, got: ${JSON.stringify(result)}`)
 
-    // Config NOT persisted — still "laya", kevUrl untouched.
+    // Config NOT persisted — still the default engine, kevUrl untouched.
+    // (With the default now kev-0.8b, a failed switch leaves the persisted
+    // block at the default; the runtime override is what's asserted intact
+    // below. The point of this assertion is that the failed probe did not
+    // persist the down kevUrl or change the stored engine from its baseline.)
     const after = getEffectiveSettings(ws.db)
-    assert.equal(after.system1?.engine, 'laya', 'failed switch must not persist the engine (still "laya")')
+    assert.equal(after.system1?.engine, 'kev-0.8b', 'failed switch must not persist the engine (still the default)')
     assert.equal(after.system1?.kevUrl, KEV_DEFAULT_URL, 'failed switch must not persist kevUrl')
 
     // Printed output carries the probe's exact error + the exact launch command.
@@ -293,4 +299,46 @@ test('S3 AC-04: kev-0.8b reachable → probe passes, persisted, override registe
     await mock.close()
     cleanupWs(ws)
   }
+})
+
+// S4 — Issue #79 / operator directive: "kev is supposed to be the default now".
+// AC-02 (startup): effectiveSystem1(null) MUST resolve engine="kev-0.8b" with
+// the default kevUrl, so a fresh process registers the KEV adapter at startup
+// (bin/nehanda-ui.mjs:1130 → initSystem1Engine → setLayaPredictOverride). This
+// is the default-contract guard: if someone reverts the default to "laya"
+// (lib/settings.mjs DEFAULT_EFFECTIVE.system1.engine), this test goes RED.
+// It also asserts the launch hint names the fine-tune checkpoint
+// (asoba/nehanda-decision-v2), NOT the upstream jaredpalmer/kev-0.8b — the
+// weights this adapter is expected to talk to.
+test('S4 default-engine: effectiveSystem1(null) → engine=kev-0.8b + default kevUrl; startup registers KEV adapter; launch hint names asoba/nehanda-decision-v2', () => {
+  // Default resolution — no settings object at all (fresh process).
+  const block = effectiveSystem1(null)
+  assert.equal(block.engine, 'kev-0.8b', `default engine must be "kev-0.8b", got "${block.engine}"`)
+  assert.equal(block.kevUrl, KEV_DEFAULT_URL, `default kevUrl must be ${KEV_DEFAULT_URL}, got "${block.kevUrl}"`)
+  assert.equal(block.timeoutMs, 3000, 'default timeoutMs must remain 3000')
+  assert.equal(block.coldTimeoutMs, 90000, 'default coldTimeoutMs must remain 90000')
+
+  // A settings object WITHOUT a system1 block (legacy) ALSO defaults to kev.
+  const legacy = effectiveSystem1({ model_config: { provider: 'zhipu' } })
+  assert.equal(legacy.engine, 'kev-0.8b', 'a settings object without a system1 block must default to "kev-0.8b"')
+
+  // Startup wiring: initSystem1Engine on the default block registers the KEV
+  // predict override (contract §3, AC-02 half 2). Assert registration by
+  // routing a System-1 call through the registered override to a local mock
+  // and observing routing.model === 'kev-0.8b'. We do NOT touch the network
+  // beyond the mock; we always clear the override in finally.
+  return (async () => {
+    const mock = await startKevMock()
+    try {
+      initSystem1Engine({ system1: { ...block, kevUrl: mock.url } })
+      const viaKev = await queryLaya('state', Q)
+      assert.equal(viaKev.routing?.model, 'kev-0.8b', 'startup default must register the KEV adapter (routing.model=kev-0.8b)')
+      const noul = viaKev.answers?.sufficient?.noul
+      assert.equal(typeof noul, 'number', 'noul answer must be a number')
+      assert.ok(noul >= 0 && noul <= 1, `noul must be in [0,1], got ${noul}`)
+    } finally {
+      clearLayaPredictOverride()
+      await mock.close()
+    }
+  })()
 })
