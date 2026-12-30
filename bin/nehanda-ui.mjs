@@ -1127,7 +1127,18 @@ try {
   process.stderr.write(`[config] ${err.message}\n`)
   process.exit(1)
 }
-initSystem1Engine(effectiveSettings)
+// ASYNC (issue #80): initSystem1Engine now awaits judge readiness before
+  // returning — for engine=kev-0.8b it ensures the serving runtime is
+  // provisioned, spawns the server if the listener is down, and polls
+  // probeKevServer under coldTimeoutMs before registering the adapter. A
+  // startup that cannot bring the judge online throws a typed error (no
+  // silent fallback) so the operator sees the failure immediately.
+  try {
+    await initSystem1Engine(effectiveSettings, { cwd: process.cwd(), print: (l) => process.stderr.write(l + '\n') })
+  } catch (err) {
+    process.stderr.write(`[kehanda] ${err.name || 'Error'}: ${err.message}\n`)
+    process.exit(1)
+  }
 
 bridge.onSubmit = async (text) => {
   const v2Mode = process.env.NEHANDA_V2 === '1'

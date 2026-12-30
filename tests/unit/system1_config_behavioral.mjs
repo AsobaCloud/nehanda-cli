@@ -13,13 +13,31 @@
 //
 // Run serial:
 //   node --test --test-concurrency=1 tests/unit/system1_config_behavioral.mjs
-import { test } from 'node:test'
+import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
 import http from 'node:http'
+
+// Issue #80 hermeticity: initSystem1Engine now awaits judge readiness and
+// calls ensureKehRuntime, which short-circuits when the .kehanda-kev-ready
+// marker exists. To make these tests deterministic and independent of the
+// real $HOME/.kehanda state (which may be absent or a leaked test artifact),
+// point KEHANDA_HOME at a per-test tmpdir with a marker so ensureKehRuntime
+// short-circuits and initSystem1Engine just probes the (mock) listener.
+const KEHANDA_TEST_HOME = path.join(os.tmpdir(), `kehanda-config-${process.pid}-`)
+let origKEHANDA_HOME = undefined
+beforeEach(() => {
+  origKEHANDA_HOME = process.env.KEHANDA_HOME
+  const home = fs.mkdtempSync(KEHANDA_TEST_HOME)
+  fs.writeFileSync(path.join(home, '.kehanda-kev-ready'), 'test-marker\n')
+  process.env.KEHANDA_HOME = home
+})
+afterEach(() => {
+  process.env.KEHANDA_HOME = origKEHANDA_HOME
+})
 
 import { openStore, closeStore } from '../../lib/store.mjs'
 import {
@@ -190,7 +208,9 @@ test('AC-02 half 2 startup init: default kev-0.8b config registers the KEV adapt
         coldTimeoutMs: 90000,
       },
     }
-    initSystem1Engine(settings)
+    // initSystem1Engine is now async (issue #80): await readiness before the
+    // adapter is registered. The listener is the local mock (mock.url).
+    await initSystem1Engine(settings)
 
     // Then: the KEV adapter is registered — the next System-1 call routes
     // through it and reports routing.model === "kev-0.8b".
@@ -358,12 +378,17 @@ test('T20 coverage — startup init KEV arm: persisted kev-0.8b registers the ad
     // (the T16 module-scope path in bin/nehanda-ui.mjs).
     const settings = bootstrapSettings(ws.db, ws.dir)
     assert.equal(settings.system1?.engine, 'kev-0.8b', 'persisted engine must survive the restart re-bootstrap')
-    initSystem1Engine(settings)
+    // initSystem1Engine is now async (issue #80): await readiness before the
+    // adapter is registered. The listener is the local mock (mock.url).
+    await initSystem1Engine(settings)
 
-    // Then (a): NO probe at startup — zero requests, zero fetch calls.
-    assert.equal(mock.hits.count, 0, 'startup init must not probe the KEV server')
+    // Then (a): issue #80 changed startup to AWAIT judge readiness — it makes
+    // exactly ONE startup probe to confirm the listener is up (mock.url is up),
+    // then registers the adapter. The old "zero startup traffic" premise no
+    // longer holds; startup now performs one readiness probe.
+    assert.equal(mock.hits.count, 1, 'startup performs exactly one readiness probe (issue #80)')
     const kevTraffic = spy.calls.filter((u) => u.includes('/v1/systemone'))
-    assert.equal(kevTraffic.length, 0, `startup must make no KEV traffic, saw: ${JSON.stringify(kevTraffic)}`)
+    assert.equal(kevTraffic.length, 1, `startup probe hits /v1/systemone exactly once, saw: ${JSON.stringify(kevTraffic)}`)
 
     // Then (b): the KEV adapter is the active predict override.
     const viaKev = await queryLaya('state', { sufficient: { type: 'noul', question: 'q' } })
@@ -371,7 +396,8 @@ test('T20 coverage — startup init KEV arm: persisted kev-0.8b registers the ad
     assert.equal(viaKev.degraded, false, 'KEV call against a live server must not be degraded')
     const noul = viaKev.answers?.sufficient?.noul
     assert.ok(noul >= 0 && noul <= 1, `noul must be in [0,1], got ${noul}`)
-    assert.equal(mock.hits.count, 1, 'exactly the per-call query may hit the mock (no startup probe)')
+    // Startup probe (1) + per-call query (1) = 2 total mock hits.
+    assert.equal(mock.hits.count, 2, 'startup probe + per-call query = 2 mock hits')
   } finally {
     clearLayaPredictOverride()
     spy.done()

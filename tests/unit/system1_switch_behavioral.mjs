@@ -43,7 +43,7 @@
 // /tmp/kev-integration/system1-impl-t11.mjs).
 //
 // Run: node --test --test-concurrency=1 tests/unit/system1_switch_behavioral.mjs
-import { test } from 'node:test'
+import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -59,6 +59,23 @@ import {
   queryLaya,
 } from '../../lib/laya.mjs'
 import { applySystem1Engine, initSystem1Engine } from '../../lib/system1.mjs'
+
+// Issue #80 hermeticity: initSystem1Engine now awaits judge readiness and
+// calls ensureKehRuntime, which short-circuits when the .kehanda-kev-ready
+// marker exists. Point KEHANDA_HOME at a per-test tmpdir with a marker so
+// ensureKehRuntime short-circuits and initSystem1Engine just probes the
+// (mock) listener — deterministic, independent of real $HOME/.kehanda state.
+const KEHANDA_TEST_HOME = path.join(os.tmpdir(), `kehanda-switch-${process.pid}-`)
+let origKEHANDA_HOME = undefined
+beforeEach(() => {
+  origKEHANDA_HOME = process.env.KEHANDA_HOME
+  const home = fs.mkdtempSync(KEHANDA_TEST_HOME)
+  fs.writeFileSync(path.join(home, '.kehanda-kev-ready'), 'test-marker\n')
+  process.env.KEHANDA_HOME = home
+})
+afterEach(() => {
+  process.env.KEHANDA_HOME = origKEHANDA_HOME
+})
 
 const KEV_DEFAULT_URL = 'http://127.0.0.1:8008/v1/systemone'
 const LAUNCH_CMD_PREFIX = 'python -m kev.serve --run asoba/nehanda-decision-v2 --port '
@@ -330,7 +347,10 @@ test('S4 default-engine: effectiveSystem1(null) → engine=kev-0.8b + default ke
   return (async () => {
     const mock = await startKevMock()
     try {
-      initSystem1Engine({ system1: { ...block, kevUrl: mock.url } })
+      // initSystem1Engine is now async (issue #80): it awaits judge readiness
+      // (ensureKehServerRunning) before registering the adapter. The listener
+      // is the local mock (mock.url), so readiness is detected quickly.
+      await initSystem1Engine({ system1: { ...block, kevUrl: mock.url } })
       const viaKev = await queryLaya('state', Q)
       assert.equal(viaKev.routing?.model, 'kev-0.8b', 'startup default must register the KEV adapter (routing.model=kev-0.8b)')
       const noul = viaKev.answers?.sufficient?.noul

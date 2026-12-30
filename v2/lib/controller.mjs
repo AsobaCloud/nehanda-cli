@@ -335,7 +335,96 @@ export class Controller {
   // pass to flip (`gateOk && ok`). `ok` is the probability conjunction
   // (degraded → false with nulls); usage/routing (windows, dropped tokens,
   // checkpoint) are recorded when the SDK reports them (AC-12/WG-11).
-  async _judgeSufficiency(task, evidence) {
+  // Sentence-boundary cap for synthesis routed to the judge.
+  // The 0.8B checkpoint (asoba/nehanda-decision-v2) was trained on OpenResearcher
+  // web-search QA where context passages median ~700 chars. Long synthesis
+  // inputs (~2400-3600 chars) map to the 'insufficient' bucket regardless of
+  // content quality (see .issues/0079-explore-sufficiency-synthesis-judge.md).
+  // The explore prompt now instructs a single plain-prose paragraph under 750
+  // chars framed as a settled factual determination, so in practice the
+  // synthesis will be well under this cap. The cap here is a safety net that
+  // never cuts mid-word or mid-sentence: it finds the last sentence boundary
+  // (period/space) at or before SYNTHESIS_MAX_CHARS and ends cleanly on that
+  // boundary (no ellipsis appended — a truncation marker would corrupt the
+  // 0.8B judge's in-distribution factual-conclusion framing).
+  static SYNTHESIS_MAX_CHARS = 800
+
+  // Sentence-boundary truncation: never cut mid-word or mid-sentence.
+  // Finds the last period+space (or double newline) at or before maxChars and
+  // ends cleanly on that boundary. If no sentence boundary exists within
+  // maxChars, falls back to the last whitespace before maxChars. Trailing
+  // whitespace is trimmed so the state ends on a complete sentence boundary
+  // with NO ellipsis (the judge rejects truncation markers).
+  static _truncateAtSentenceBoundary(text, maxChars) {
+    if (text.length <= maxChars) return text
+    const slice = text.slice(0, maxChars)
+    // Prefer the last sentence boundary (". " or "!\n" or "?\n") within the slice.
+    let cut = -1
+    const periodSpace = slice.lastIndexOf('. ')
+    const periodNewline = slice.lastIndexOf('.\n')
+    const exclamNewline = slice.lastIndexOf('!\n')
+    const questNewline = slice.lastIndexOf('?\n')
+    cut = Math.max(periodSpace, periodNewline, exclamNewline, questNewline)
+    if (cut < 0) {
+      // No sentence boundary: fall back to the last whitespace before maxChars.
+      const lastSpace = slice.lastIndexOf(' ')
+      const lastNewline = slice.lastIndexOf('\n')
+      cut = Math.max(lastSpace, lastNewline)
+    }
+    if (cut < 0) {
+      // No whitespace at all: hard-cut at maxChars (should not happen for prose).
+      return slice
+    }
+    // cut points at the last boundary char (period or space). Advance past it.
+    let end = cut + 1
+    if (end < slice.length && slice[end] === ' ') end++
+    // End cleanly on the boundary with no ellipsis marker.
+    return slice.slice(0, end).replace(/\s+$/, '')
+  }
+
+  async _judgeSufficiency(task, evidence, synthesis) {
+    // The System-1 judge is a small pointer-head model (asoba/
+    // nehanda-decision-v2 fine-tune): it scores the explore agent's factual-
+    // conclusion SYNTHESIS verbatim. It is trained on short factual-conclusion
+    // narratives, so the judge must receive ONLY the synthesis itself — never
+    // the "Task: ..." framing and never the _packJudgeState bullet dump, both of
+    // which corrupt the verdict (the model rejects "Task:" prefixes, trailing
+    // ellipses, and raw observation scaffolding). When a substantive synthesis
+    // is present we hand it to the judge sentence-boundary capped to
+    // SYNTHESIS_MAX_CHARS as a safety net (capped cleanly, no ellipsis). When
+    // there is no synthesis we fall back to the existing _packJudgeState bullet
+    // dump (no regression). The deterministic coverage/relevance floor
+    // (_deterministicSufficiency) still gates independently, so the judge
+    // verdict is never the sole signal.
+    const summary = (typeof synthesis === 'string' ? synthesis : '').trim()
+    if (summary && summary.length >= 40) {
+      const capped = Controller._truncateAtSentenceBoundary(summary, Controller.SYNTHESIS_MAX_CHARS)
+      const state = capped
+      const r = await laya.assessEvidence(state, Object.assign({}, this.layaOpts))
+      console.log('[LAYA_SUFF]', JSON.stringify({
+        degraded: !!r.degraded,
+        error: r.error || null,
+        sufficient: r.sufficient,
+        missing_required: r.missing_required,
+        contradiction: r.contradiction,
+        further_utility: r.further_utility,
+        stateChars: state.length,
+        stateWindows: r.usage && r.usage.windows,
+        stateTokensDropped: r.usage && r.usage.state_tokens_dropped,
+        elapsedMs: r.elapsedMs,
+        synthesisOriginalLen: summary.length,
+        synthesisCapped: summary.length > Controller.SYNTHESIS_MAX_CHARS
+      }))
+      if (r.degraded) {
+        this.record({ type: 'sufficiency', ok: false, degraded: true, error: r.error || 'Laya sidecar degraded', elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length })
+        const err = new Error('Laya sufficiency check failed (system error): ' + (r.error || 'sidecar degraded'))
+        err.name = 'LayaUnavailableError'
+        throw err
+      }
+      const ok = r.sufficient >= THETA_SUFF && r.missing_required < THETA_CONT && r.contradiction < THETA_CONT
+      this.record({ type: 'sufficiency', ok, sufficient: r.sufficient, missing_required: r.missing_required, contradiction: r.contradiction, further_utility: r.further_utility, degraded: false, error: null, elapsedMs: r.elapsedMs != null ? r.elapsedMs : null, stateChars: state.length, stateWindows: r.usage && r.usage.windows != null ? r.usage.windows : null, stateTokensDropped: r.usage && r.usage.state_tokens_dropped != null ? r.usage.state_tokens_dropped : null, checkpoint: r.routing && r.routing.model ? r.routing.model : null, max_len: r.usage && r.usage.windows != null && r.usage.windows <= 1 ? 8192 : null, answers: r.answers || null })
+      return { ok, verdict: r }
+    }
     const state = this._packJudgeState(task, evidence, null)
     const r = await laya.assessEvidence(state, Object.assign({}, this.layaOpts))
     console.log('[LAYA_SUFF]', JSON.stringify({
@@ -1344,7 +1433,7 @@ export class Controller {
       // this round) AND System-1 sufficiency must both pass before the flip
       // to diagnose. Floor-pass with System-1 fail/degraded falls through
       // to the AC-15 continuation/blocker path below with verdicts recorded.
-      const sufficiency = await this._judgeSufficiency(task, evidence)
+      const sufficiency = await this._judgeSufficiency(task, evidence, exploreResp ? (exploreResp.content || '') : '')
       if (sufficiency.ok) {
         this.setPhase('diagnose')
         this.record({ type: 'phase', phase: 'diagnose' })
