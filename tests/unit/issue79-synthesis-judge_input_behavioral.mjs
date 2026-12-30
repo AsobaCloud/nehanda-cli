@@ -163,8 +163,18 @@ test('AC-5: the explore system prompt instructs the factual-conclusion template 
   // (b) The exact factual-conclusion template shape must be specified.
   assert.ok(/Determination complete\./.test(promptLine),
     'explore prompt must specify the "Determination complete." factual-conclusion template')
-  assert.ok(/All sources have been located and cross-checked against each other\./.test(promptLine),
-    'explore prompt must specify the settled-determination closing sentence')
+  // (b2) Evidence-grounding instruction: each finding must be tied to its source
+  //      via the verb "confirms" (the probe-proven lever that moves the judge).
+  assert.ok(/using the verb "confirms"/.test(promptLine),
+    'explore prompt must instruct grounding each finding in its source using the verb "confirms"')
+  assert.ok(/grounds that finding in the specific source you inspected/i.test(promptLine),
+    'explore prompt must instruct grounding each finding in the specific inspected source')
+  // (b3) Settled present/missing closing line: the synthesis must state explicitly
+  //      whether the required facts are present or absent (probe-proven).
+  assert.ok(/"nothing required for this task is missing"/.test(promptLine),
+    'explore prompt must instruct an explicit "nothing required for this task is missing" present-closing')
+  assert.ok(/name the specific required evidence that is still missing/i.test(promptLine),
+    'explore prompt must instruct naming the specific missing evidence in the absent-closing')
   // (c) Framing / bullets / labels / unresolved-sections must be banned.
   assert.ok(/no bullet lists/i.test(promptLine),
     'explore prompt must explicitly ban bullet lists')
@@ -172,6 +182,11 @@ test('AC-5: the explore system prompt instructs the factual-conclusion template 
     'explore prompt must explicitly ban a "Task:" prefix in the conclusion')
   assert.ok(/no "Conclusion:" label/i.test(promptLine),
     'explore prompt must explicitly ban a "Conclusion:" label')
+  // (c2) Raw tool-output / observation-bullet ban (probe: raw dumps hurt the verdict).
+  assert.ok(/no "\- \[glob\]\/\[grep\]\/\[read\]/.test(promptLine),
+    'explore prompt must explicitly ban pasting "- [glob]/[grep]/[read]" observation lines into the synthesis')
+  assert.ok(/Never paste raw tool output/i.test(promptLine),
+    'explore prompt must explicitly instruct never pasting raw tool output into the synthesis')
   // (d) Concrete established facts over repeated negations.
   assert.ok(/do not write|do not use|state concrete established facts|instead of repeated negation/i.test(promptLine),
     'explore prompt must instruct stating concrete established facts rather than repeated negations ("does not exist"/"0 matches")')
@@ -228,4 +243,61 @@ test('AC-7: a synthesis longer than SYNTHESIS_MAX_CHARS is truncated at a senten
   // 5) The settled-determination opening is preserved at the head.
   assert.ok(capturedState.startsWith('Determination complete.'),
     'truncated judge state must preserve the "Determination complete." opening')
+})
+
+test('AC-8: the winning synthesis shape (grounded facts + explicit present/missing) passes S02 and fails S01 on the live judge', async () => {
+  // Behavioral validation of the AC-5 prompt calibration. The two syntheses
+  // below are exactly the probe-validated winning shapes for the two real
+  // issue-66 states:
+  //   S02 (label=True):  suff=0.6463, missing_required=0.2921 -> PASS (>=0.6)
+  //   S01 (label=False): suff=0.0201, missing_required=0.9764 -> FAIL (<0.6)
+  // The winning shape is: opens with "Determination complete.", grounds each
+  // finding in its source via the verb "confirms", and closes with an explicit
+  // present/missing settled line. It does NOT inline raw grep/read excerpts
+  // (the probe showed that lowers the score) and does NOT use _packJudgeState
+  // framing.
+  const WINNING_S02 = 'Determination complete. The collected evidence confirms the facts required to author lib/duration_format.mjs: the package.json read confirms the repo is the @asobacloud/nehanda ESM package (type:module) with a test:unit:issue66 runner that serially invokes the tests/unit/issue66-*_behavioral.mjs files, and the lib/ grep confirms existing formatting helpers (lib/modelDiscovery.mjs returns human-readable KB/MB/GB strings). Both required facts are present in the evidence, so nothing required for this task is missing.'
+  const WINNING_S01 = 'Determination complete. The collected evidence does not confirm the facts required to author lib/duration_format.mjs: the reads confirm only lib/version.mjs and lib/anthropicHeaders.mjs were captured, and none of them confirms the package.json manifest, the test:unit:issue66 runner wiring, or any existing formatting helper. The module-location and formatting facts are not present in the evidence, so required evidence for this task is missing.'
+
+  const url = 'http://127.0.0.1:8008/v1/systemone'
+  async function score(synthesis) {
+    const body = JSON.stringify({
+      state: synthesis,
+      questions: {
+        sufficient: {
+          type: 'noul',
+          instructions: 'Is the current evidence set sufficient to answer?',
+          criteria: { true: 'the evidence set contains everything needed to answer the task', false: 'required evidence is still missing to answer the task' },
+        },
+        missing_required: {
+          type: 'noul',
+          instructions: 'Is required evidence still missing?',
+          criteria: { true: 'evidence required to answer the task is still missing', false: 'no required evidence is missing' },
+        },
+      },
+      model: 'multilingual',
+    })
+    const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
+    if (!resp.ok) throw new Error('judge ' + resp.status)
+    const data = await resp.json()
+    return { suff: data.answers.sufficient.noul, miss: data.answers.missing_required.noul }
+  }
+
+  let s02, s01
+  try {
+    s02 = await score(WINNING_S02)
+    s01 = await score(WINNING_S01)
+  } catch (e) {
+    console.log('skip AC-8: judge not reachable at ' + url + ' (' + e + ')')
+    return
+  }
+  // S02: the genuinely-sufficient state must be deemed sufficient by the judge.
+  assert.ok(s02.suff >= 0.6 && s02.miss < 0.6,
+    'S02 winning synthesis must PASS the gate (suff>=0.6 and missing<0.6); got suff=' + s02.suff.toFixed(4) + ' miss=' + s02.miss.toFixed(4))
+  // S01: the genuinely-insufficient state must be deemed insufficient by the judge.
+  assert.ok(s01.suff < 0.6,
+    'S01 winning synthesis must FAIL the gate (suff<0.6); got suff=' + s01.suff.toFixed(4))
+  // The framing must discriminate: the gap must be substantial.
+  assert.ok((s02.suff - s01.suff) >= 0.5,
+    'winning framing must separate the states (S02-S01 gap); got ' + (s02.suff - s01.suff).toFixed(4))
 })

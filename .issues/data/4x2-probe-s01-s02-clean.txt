@@ -1,0 +1,32 @@
+label(S01)=False  label(S02)=True  THETA=0.60
+
+=== 4x2 PROBE (judge = asoba/nehanda-decision-v2 @ :8008) ===
+label: S01=False (expected-insufficient)   S02=True (expected-sufficient)
+
+Shape | S01 P(suff) | S01 P(miss) | S01 P(contra) | S01 ok | S01 chars | S02 P(suff) | S02 P(miss) | S02 P(contra) | S02 ok | S02 chars
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Shape 1: Raw _packJudgeState dump (no cap) | 0.0159 | 0.9857 | 0.0003 | False | 7502 | 0.0151 | 0.9857 | 0.0004 | False | 18476
+Shape 2: Short prose synth <=750 (no excerpts) | 0.0141 | 0.9850 | 0.0007 | False | 500 | 0.4010 | 0.5322 | 0.0000 | False | 558
+Shape 3: Short prose + 3-5 real excerpts inline | 0.0119 | 0.9879 | 0.0006 | False | 2262 | 0.1621 | 0.8173 | 0.0000 | False | 640
+Shape 4: _packJudgeState + full codebase excerpts | 0.0161 | 0.9854 | 0.0003 | False | 7449 | 0.0152 | 0.9856 | 0.0004 | False | 18423
+
+NOTE: ok = suff>=0.6 and missing<0.6 and contradiction<0.6 (v2/lib/controller.mjs)
+
+=== SHAPE2_S01  (500 chars) ===
+Determination complete. The collected evidence does not establish the facts required to author lib/duration_format.mjs. The workspace glob lists the lib/ and tests/unit/ trees but the reads captured are limited to lib/version.mjs and lib/anthropicHeaders.mjs plus one long test-file read; none of those excerpts contain the package manifest, the test-runner script wiring for tests/unit, or any existing number/date formatting helper to mirror. The evidence set is therefore incomplete for this task.
+
+=== SHAPE2_S02  (558 chars) ===
+Determination complete. The collected evidence establishes the facts required to author lib/duration_format.mjs: the package.json manifest read shows the repo is the @asobacloud/nehanda ESM package (type:module) with a test:unit:issue66 runner that serially invokes the tests/unit/issue66-*_behavioral.mjs files, and the lib/ grep shows existing formatting helpers (lib/modelDiscovery.mjs returns human-readable KB/MB/GB strings). This confirms both the module convention (ESM export) and a formatting precedent to align with, so the exploration is complete.
+
+=== SHAPE3_S01  (2262 chars) ===
+Determination complete. The exploration read only lib/version.mjs and lib/anthropicHeaders.mjs before stopping; neither excerpt contains the package manifest, the unit-test runner wiring, nor any formatting helper. Evidence lines:
+  - /private/var/folders/33/zy2_tt9n1wz7ypj3bbpk_9xr0000gn/T/issue66-wt-dlVKhy (full): lib/anthropicHeaders.mjs lib/app.mjs lib/auth.mjs lib/bashguard.mjs lib/branch-coverage-collector.mjs lib/compact.mjs lib/configureProvider.mjs lib/energy-middleware.mjs lib/explore.mjs lib/hookShapeOrder.mjs lib/hookplane.mjs lib/instructions.mjs lib/issues.mjs lib/jev_read.mjs lib/jev_write.mjs lib/kev.mjs lib/laya.mjs lib/laya_sidecar.mjs lib/mcp-config.mjs lib/mcp.mjs lib/modelConfig.mjs lib/modelDiscovery.mjs lib/modelPicker.mjs lib/openaiCompat.mjs lib/orchestrate.mjs lib/paths.mjs lib/permissions.mjs lib/repoMap.mjs lib/safety-gate.mjs lib/sandbox-proxy.mjs lib/sandbox.mjs lib/sdlc-evidence.mjs lib/settings.mjs lib/slashCommands.mjs lib/store.mjs lib/system1.mjs lib/team.mjs lib/testEvidence.mjs lib/testgen.mjs lib/tools.mjs lib/transcript.mjs lib/ui.mjs lib/version.mjs lib/workflow.mjs lib/worktree.mjs lib/anthropicHeaders.mjs lib/app.mjs lib/auth.mjs lib/bashguard.mjs lib/branch-coverage-collector.mjs lib/compact.mjs lib/configureProvider.mjs lib/en
+  - /private/var/folders/33/zy2_tt9n1wz7ypj3bbpk_9xr0000gn/T/issue66-wt-dlVKhy (full): tests/unit/issue66-explore-diagnose_behavioral.mjs tests/unit/issue66-harness.mjs tests/unit/issue66-harness_behavioral.mjs tests/unit/issue66-non-sdlc-loop_behavioral.mjs tests/unit/issue66-ui_behavioral.mjs tests/unit/issue66-worker-laya_behavioral.mjs tests/unit/issue66-workflow-gates_behavioral.mjs tests/unit/kev_adapter_behavioral.mjs tests/unit/system1_config_behavioral.mjs tests/unit/system1_switch_behavioral.mjs tests/unit/v2-notebook-tooling_behavioral.mjs tests/unit/vllm_tunnel_behavioral.mjs tests/unit/vllm_tunnel_ubuntu_behavioral.mjs tests/unit/issue66-explore-diagnose_behavioral.mjs tests/unit/issue66-harness.mjs tests/unit/issue66-harness_behavioral.mjs tests/unit/issue66-non-sdl
+  - /private/var/folders/33/zy2_tt9n1wz7ypj3bbpk_9xr0000gn/T/issue66-wt-dlVKhy (full): (no matches) (no matches)
+This evidence set is incomplete for authoring the requested module.
+
+=== SHAPE3_S02  (640 chars) ===
+Determination complete. The exploration captured the package manifest and the lib/ formatting helpers, which the task requires. Evidence lines:
+  - [read] package.json: { "name": "@asobacloud/nehanda", "version": "2.0.0", "type": "module", "repository": { "type": "git", "url": "https://github.com/AsobaCloud/nehanda-cl
+  - [grep] lib: ../../../../../../privatelib/app.mjs:73: const leftWidth = Math.floor(bannerWidth * 0.4) ../../../../../../privatelib/compact.mjs:130: const confStr =
+The package.json manifest and the modelDiscovery formatting excerpt establish the ESM convention and a formatting precedent; the exploration is complete.
