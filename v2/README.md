@@ -6,7 +6,7 @@ The Ink workflow is tracked by [issue #66](https://github.com/AsobaCloud/nehanda
 
 Launch `node /path/to/nehanda-cli/v2/bin/cli.mjs` from the target workspace, or run `NEHANDA_V2=1 nehanda` when the checkout's Nehanda TUI is installed. The v2 entry uses the configured Nehanda agent. Submitting a task starts Explore with read-only tools. The terminal shows the current phase, completed messages, activity, and operator questions. Esc cancels the current operation and leaves the run recoverable.
 
-The production Ink adapter is `bin/nehanda-ui.mjs`. V2 uses `~/.config/nehanda/ona-v2-session.db`. Run `/resume [session-id]` or `/retry` to continue from durable state. At Confirm Fix, review the original regression command, the three checker results, and branch coverage. After confirming, use `/commit` to review and separately authorize a scoped commit, or `/done` to acknowledge reset.
+The production Ink adapter is `bin/nehanda-ui.mjs`. V2 uses `~/.config/nehanda/ona-v2-session.db`. Run `/resume [session-id]` or `/retry` to continue from durable state, or `/batch [file.yml|file.md]` to run an approved SDLC plan or strict batch spec one Task ID per turn. At Confirm Fix, review the original regression command, the three checker results, and branch coverage. After confirming, use `/commit` to review and separately authorize a scoped commit, or `/done` to acknowledge reset.
 
 ## Harness design decisions
 
@@ -20,7 +20,8 @@ The production Ink adapter is `bin/nehanda-ui.mjs`. V2 uses `~/.config/nehanda/o
 | File | Responsibility |
 |---|---|
 | `v2/bin/cli.mjs` and `bin/nehanda-ui.mjs` | Select v2, mount the existing Ink interface, and forward input, approval, and cancellation. |
-| `v2/lib/controller.mjs` | Restore the task and phase, execute the phase handlers, and present completed results and decisions. |
+| `v2/lib/controller.mjs` | Restore the task and phase, execute the phase handlers, run `/batch` campaigns, and present completed results and decisions. |
+| `v2/lib/batch/spec.mjs` | Parse and strictly validate `version: 1` YAML / Markdown-frontmatter batch specs (`governed` or `standalone`, workspace-canonical `allowed_paths`, acyclic `depends_on`). |
 | `v2/lib/workflow/machine.mjs` and `v2/lib/execution/permissions.mjs` | Define phase and retry edges, tool admission, and authorized write paths. |
 | `v2/lib/memory/jev.mjs` and SQLite | Use the shared Jev-Mem/Laya store for durable source observations and recall. Execution, phase, and approval records are stored separately from retrieval. |
 | `v2/lib/providers/openai.mjs` | Send phase messages and native tools to the configured endpoint. Record request bodies without headers, provider responses, reasoning, and completion separately. |

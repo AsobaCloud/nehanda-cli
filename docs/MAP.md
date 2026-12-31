@@ -423,3 +423,18 @@ The System-1 inference engine is selectable at runtime: the default Laya sidecar
 
 **Behavioral proof:** `tests/unit/system1_config_behavioral.mjs` (AC-01 fail-loud validation + AC-02 bootstrap/init arms, 15 tests), `tests/unit/system1_switch_behavioral.mjs` (AC-03 unreachable / AC-04 reachable / AC-06 round-trip, 3 tests), `tests/unit/kev_adapter_behavioral.mjs` (adapter + probe contract, 13 tests). Live AC-07 evidence (real `kev.serve` on :8008, real ODSE payloads 17.8K / 98.3K chars, no 422 at 49,793 tokens, warm 329 / 630 ms, cold 13,488 / 56,025 ms inside the 90,000 ms budget) is recorded in `.issues/kev-integration-contract.md`.
 
+---
+
+## Batch Mode & Strict Plan Spec (`#77`)
+
+Adds deterministic 1-Task-ID-per-turn batch execution to Nehanda v2 without requiring side files for interactive users, while supporting strict `.yml`/`.md` specs for external plans:
+
+- **Schema (`v2/schema.sql`):** `batch_campaigns` and `batch_tasks` tables persist campaign `mode` (`governed` | `standalone`), `issue_ref`, `pinned_provider`/`pinned_model`, `allowed_paths_json`, `depends_on_json`, `gate`, `proof_path`, and `error_path`.
+- **Strict Validator (`v2/lib/batch/spec.mjs`):** `validateBatchSpec` (with `extractYamlFrontmatter` and `parseBatchYaml`) validates `version: 1`, `title`, `mode`, `issue` (required for `governed`), workspace-canonical `allowed_paths` (rejects `..` escapes and absolute paths), admitted `tools`, `pass_cmd`, and acyclic `depends_on` DAGs — failing loudly before any DB write or model call.
+- **Controller (`v2/lib/controller.mjs`):**
+  - `findConfirmedPlans()` queries `ona-v2-session.db` (`plan` + `plan_approval` events joined with `conversations`) for the active conversation first and uncompleted `project_dir` plans second.
+  - `startBatchCampaign()` enforces that early unapproved phases (`explore`..`create_tests`) cannot hop into batch without a `plan_approval` (unless `external: true` for standalone specs).
+  - `runBatchStep()` runs the Pre-Turn Guard (next `todo` task whose `depends_on` are `done`, `⛔GATE` operator confirmation), executes 1 Task ID per turn, writes proof to `/tmp/nehanda-batch-<id>/<ID>-proof.log`, and runs the Post-Turn Deterministic Verifier (`pass_cmd` + optional `negative_control_cmd`). Failures write `/tmp/nehanda-batch-<id>/<ID>-error.log`, mark `blocked`, and append `<ID>-fix`; `governed` completion transitions `implement → verify`.
+- **UI (`bin/nehanda-ui.mjs`, `lib/slashCommands.mjs`):** `/batch` is registered in `TUI_SLASH_COMMANDS` and `v2Command` dispatch (permitted from `idle` as well as active phases). `/batch` opens the confirmed-plan/file menu; `/batch <file.yml|file.md>` validates and runs the spec after `[y/N]` confirmation.
+- **Behavioral proof:** `tests/unit/issue77-batch-mode_behavioral.mjs` (GWT-1..5, 6 tests) and `tests/unit/issue77-batch-spec-coverage_behavioral.mjs` (edge cases & `blocked` → `*-fix` escalation, 3 tests).
+

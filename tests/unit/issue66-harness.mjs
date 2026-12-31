@@ -20,6 +20,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { openStore, closeStore, withTransaction } from '../../lib/store.mjs'
+import { getEffectiveSettings, effectiveSystem1 } from '../../lib/settings.mjs'
+import { createKevPredict } from '../../lib/kev.mjs'
+import { setLayaPredictOverride, clearLayaPredictOverride } from '../../lib/laya.mjs'
 import { anthropicToolDefinitions, executeBuiltinTool } from '../../lib/tools.mjs'
 import { createController } from '../../v2/lib/controller.mjs'
 import { resolveWithinWorkspace } from '../../v2/lib/execution/sandbox.mjs'
@@ -476,10 +479,114 @@ process.once('exit', () => {
 // Doc: test-plan §2.4. Code: v2/lib/controller.mjs:38-68 (constructor
 // options), :1219-1220 (createController), :600-606 (askOperator; missing
 // ask throws — used by UX-10.3/WG-05 cells, hence ask:null support).
+//
+// KEV BRIDGE (test-only, Issue #79 live-validation):
+// When the operator's persisted System-1 engine is "kev-0.8b" (the
+// asoba/nehanda-decision-v2 fine-tune served by `python -m kev.serve`),
+// this bridge registers the REAL KEV predict adapter (lib/kev.mjs
+// createKevPredict) as the lib/laya.mjs predict override — exactly what
+// bin/nehanda-ui.mjs:1130 → initSystem1Engine does at production startup.
+// The harness (test-plan §1.2) forbids setLayaPredictOverride for the
+// *sidecar* path, but the KEV bridge is the production wiring itself: it
+// installs the real network-backed predictor, not a fake. Without this
+// bridge, queryLaya (lib/laya.mjs:253) falls through to the local
+// laya_worker.py sidecar, which does NOT exercise the issue #79
+// explore→synthesis→judge path against the 0.8B fine-tune.
+//
+// The bridge wraps the KEV predictor to LOG the exact `state` string sent
+// and the raw response (noul, latency_ms) to stderr so an operator can
+// inspect the real I/O without any production-code changes.
+//
+// The bridge ONLY activates when the persisted engine is "kev-0.8b" (read
+// from the operator's real session DB at ~/.config/nehanda/ona-v2-session.db).
+// It NEVER fakes a predictor, NEVER retries, and ALWAYS clears the override
+// in teardown so other suites are unaffected.
+//
+// Guardrails:
+//   - Reads settings_snapshot from the REAL session DB (not the hermetic
+//     test DB) so it reflects the operator's live configuration.
+//   - Uses effectiveSystem1() to validate + fill defaults.
+//   - Wraps createKevPredict with a logging decorator (stderr only).
+//   - Returns { cleanup } so makeController can register teardown.
+function maybeBridgeKevForTests() {
+  const sessionDbPath = path.join(os.homedir(), '.config', 'nehanda', 'ona-v2-session.db')
+  let cleanup = () => {}
+  try {
+    if (!fs.existsSync(sessionDbPath)) {
+      return { active: false, cleanup }
+    }
+    // Open the real session DB read-only (WAL allows concurrent readers).
+    const sessionDb = openStore(sessionDbPath)
+    const settings = getEffectiveSettings(sessionDb)
+    const block = effectiveSystem1(settings)
+    if (block.engine !== 'kev-0.8b') {
+      return { active: false, cleanup }
+    }
+    // Install the REAL KEV adapter wrapped with I/O logging.
+    const kevPredict = createKevPredict(block)
+    const loggingPredict = async (state, questions) => {
+      const started = Date.now()
+      process.stderr.write(`[KEV_BRIDGE] === System-1 judge call ===\n`)
+      process.stderr.write(`[KEV_BRIDGE] kevUrl: ${block.kevUrl}\n`)
+      process.stderr.write(`[KEV_BRIDGE] state (first 2000 chars):\n${(state || '').slice(0, 2000)}\n`)
+      if ((state || '').length > 2000) {
+        process.stderr.write(`[KEV_BRIDGE] ... (truncated, total ${state.length} chars)\n`)
+      }
+      process.stderr.write(`[KEV_BRIDGE] state length: ${state ? state.length : 0}\n`)
+      try {
+        const result = await kevPredict(state, questions)
+        const elapsed = Date.now() - started
+        const noul = result.answers?.sufficient?.noul
+        process.stderr.write(`[KEV_BRIDGE] === System-1 judge response (${elapsed} ms) ===\n`)
+        process.stderr.write(`[KEV_BRIDGE] routing.model: ${result.routing?.model}\n`)
+        process.stderr.write(`[KEV_BRIDGE] sufficient.noul: ${noul}\n`)
+        if (result.answers) {
+          process.stderr.write(`[KEV_BRIDGE] raw answers: ${JSON.stringify(result.answers).slice(0, 2000)}\n`)
+        }
+        process.stderr.write(`[KEV_BRIDGE] ================================\n\n`)
+        return result
+      } catch (err) {
+        const elapsed = Date.now() - started
+        process.stderr.write(`[KEV_BRIDGE] === System-1 judge ERROR (${elapsed} ms) ===\n`)
+        process.stderr.write(`[KEV_BRIDGE] ${err.name}: ${err.message}\n`)
+        process.stderr.write(`[KEV_BRIDGE] ================================\n\n`)
+        throw err
+      }
+    }
+    setLayaPredictOverride(loggingPredict)
+    process.stderr.write(`[KEV_BRIDGE] Installed KEV adapter: ${block.kevUrl} (engine=${block.engine})\n`)
+    cleanup = () => {
+      clearLayaPredictOverride()
+      process.stderr.write(`[KEV_BRIDGE] Cleared KEV adapter override.\n`)
+    }
+    return { active: true, cleanup, block }
+  } catch (err) {
+    process.stderr.write(`[KEV_BRIDGE] Failed to bridge KEV: ${err.message}\n`)
+    return { active: false, cleanup }
+  }
+}
+
 export function makeController(overrides = {}) {
   const ws = overrides.ws
   if (!ws) throw new Error('makeController requires { ws } from makeWorkspace()')
   if (!ws.db) openHermeticStore(ws)
+
+  // KEV BRIDGE (Issue #79 live-validation): if the operator's persisted
+  // System-1 engine is "kev-0.8b", register the REAL KEV adapter (with I/O
+  // logging) so the live e2e routes System-1 through the 0.8B fine-tune
+  // instead of the local laya_worker.py sidecar. This mirrors production
+  // startup (bin/nehanda-ui.mjs:1130 → initSystem1Engine →
+  // setLayaPredictOverride(createKevPredict(...))). Teardown clears the
+  // override so other suites are unaffected.
+  const kevBridge = maybeBridgeKevForTests()
+  if (kevBridge.active) {
+    const priorCleanup = ws.cleanup
+    ws.cleanup = function () {
+      kevBridge.cleanup()
+      priorCleanup.call(this)
+    }
+  }
+
   const phases = []
   const messages = []
   const asks = []
@@ -538,6 +645,7 @@ export function makeController(overrides = {}) {
     contextTokens: overrides.contextTokens,
     outputTokens: overrides.outputTokens,
     temperature: overrides.temperature,
+    exploreMaxIterations: overrides.exploreMaxIterations,
     layaOpts: overrides.layaOpts,
   })
   cancelHolder.controller = controller

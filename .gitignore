@@ -11,3 +11,6 @@ release.sh
 
 # c8 / node --test coverage temp dumps (regenerable per-process V8 output)
 coverage/tmp/
+
+# research / data artifacts (not part of the product)
+.issues/
