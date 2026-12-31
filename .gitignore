@@ -14,3 +14,8 @@ coverage/tmp/
 
 # research / data artifacts (not part of the product)
 .issues/
+lib/corpus_*.mjs
+tests/unit/issue78-*.mjs
+tests/unit/developer-guide-v2-map_behavioral.mjs
+docs/kev-corpus-finetune-runbook.md
+docs/holdout-evaluation-report.md
