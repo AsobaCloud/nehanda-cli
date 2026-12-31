@@ -799,6 +799,7 @@ included so a degradation warning is not misattributed.
 | Intent classification for instruction shaping | `classifyUserIntent` (`lib/laya.mjs:265`), called at `lib/orchestrate.mjs:1726` | Injects `[TASK CONTEXT — System 1]` only for `idle`, `explore`, `default` phases (`lib/orchestrate.mjs:392`) |
 | Bashguard auto-approval | `lib/tools.mjs:512–530` | `is_safe_to_auto_approve >= 0.85`; medium-risk only; high-risk always prompts |
 | Fallback compaction scoring | `scoreTranscriptEntries` (`lib/compact.mjs:398`) | Prunes tool results below `0.25`; degraded Laya keeps everything |
+| v2 explore→diagnose sufficiency judge | `Controller._judgeSufficiency` (`v2/lib/controller.mjs`), driven by `runAgentLoop` (`v2/lib/loop.mjs`) | Evaluates the explore agent's distilled factual-conclusion synthesis (sentence-boundary capped to `SYNTHESIS_MAX_CHARS`); the synthesis prompt directs the agent to ground each finding in its inspected source and to state explicitly whether the required facts are present or missing. Falls back to the `_packJudgeState` bullet dump only when there is no substantive synthesis. |
 
 All three emit the same `[laya] WARNING: System-1 degraded` line, so a single warning does
 not tell you which caller failed. The DB evidence (state/type scores/edges) isolates
